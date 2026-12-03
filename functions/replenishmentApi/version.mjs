@@ -1,1 +1,1 @@
-export const API_VERSION = 'cloudbase-1.4.1';
+export const API_VERSION = 'cloudbase-1.7.0';

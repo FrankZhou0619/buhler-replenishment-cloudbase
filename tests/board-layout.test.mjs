@@ -7,6 +7,10 @@ import { memoryStore } from './memory-store.mjs';
 
 const catalog = JSON.parse(await readFile(new URL('../private/catalog.json', import.meta.url)));
 const layout = JSON.parse(await readFile(new URL('../private/layout.json', import.meta.url)));
+const pilotBoard = {
+  catalog: JSON.parse(await readFile(new URL('../private/pilot-catalog.json', import.meta.url))),
+  layout: JSON.parse(await readFile(new URL('../private/pilot-layout.json', import.meta.url)))
+};
 const admin = { uid: 'admin' }, inspector = { uid: 'inspector' };
 const newItem = { L: 'TEST-PART', M: '测试料盒', N: 'M 6', BI: '80', BX: '21/3-4', row: 2 };
 let sequence = 0;
@@ -14,7 +18,7 @@ const op = () => 'layout_test_' + String(++sequence).padStart(16, '0');
 
 function fixture() {
   const store = memoryStore();
-  const call = createService({ store, catalog, layout, referenceImage: 'BASE_IMAGE', config: {
+  const call = createService({ store, catalog, layout, pilotBoard, referenceImage: 'BASE_IMAGE', config: {
     APP_ADMIN_UIDS: 'admin', APP_INSPECTOR_UIDS: 'inspector'
   } });
   const get = (path, body = {}) => call({ method: 'GET', path, body }, admin);
@@ -82,9 +86,36 @@ test('import protects open bins, keeps order snapshots, and routes new bins thro
   assert.equal((await report(newItem.BX, 1)).status, 200);
   const state = (await t.get('/api/state', { layoutRevision: 0 })).data;
   assert.equal(state.bins.find(b => b.location === old.BX).request_id, existingOrder);
-  assert.deepEqual(state.orders[0].items[0], old);
+  assert.deepEqual(state.orders[0].items[0], { ...old, reported_by: 'admin', replenishment_state: 'unknown' });
   const newOrder = await t.post('/api/requests', { locations: [newItem.BX], layoutRevision: 1, operationId: op() });
   assert.equal(newOrder.status, 200);
-  assert.deepEqual((await t.store.get('orders', newOrder.data.id)).items[0], newItem);
+  assert.deepEqual((await t.store.get('orders', newOrder.data.id)).items[0], { ...newItem, reported_by: 'admin' });
   assert.equal((await report(newItem.BX, 1, 2, 'full')).status, 200);
+});
+
+test('explicit pilot activation uses actual M4/M5 data, requires admin, and protects open legacy bins', async () => {
+  const t = fixture();
+  assert.equal((await t.get('/api/bootstrap')).data.catalog.length, 257);
+  const activation = { operationId: op(), layoutRevision: 0 };
+  assert.equal((await t.post('/api/layout/pilot', activation, inspector)).status, 403);
+  const old = catalog[0].BX;
+  const report = await t.post('/api/bin', { location: old, target: 'pending', expectedRevision: 0, operationId: op() });
+  assert.equal(report.status, 200);
+  assert.equal((await t.post('/api/layout/pilot', activation)).status, 409);
+  const undo = await t.post('/api/bin', { location: old, target: 'cancel', expectedRevision: 1, operationId: op() });
+  assert.equal(undo.status, 200);
+  assert.equal((await t.post('/api/layout/pilot', activation)).status, 200);
+  const world = (await t.get('/api/bootstrap')).data;
+  assert.deepEqual(world.layout.map(rack => [rack.rack, rack.label]), [[43, 'M4'], [44, 'M5']]);
+  assert.equal(world.catalog.length, 60);
+  assert.equal(new Set(world.layout.flatMap(rack => rack.cells.map(cell => cell.location))).size, world.catalog.length);
+  assert.equal((await t.post('/api/bin', { location: world.catalog[0].BX, target: 'pending', expectedRevision: 0, operationId: op(), layoutRevision: 1 }, inspector)).status, 403);
+  const grant = await t.post('/api/access/member/save', { uid: inspector.uid, originalUid: inspector.uid, username: 'inspector', label: '布勒线长',
+    role: 'lead', enabled: true, rackScopes: ['M4'], revision: 0 });
+  assert.equal(grant.status, 200);
+  const m4 = world.catalog.find(item => item.BX.startsWith('M4')).BX;
+  const m5 = world.catalog.find(item => item.BX.startsWith('M5')).BX;
+  const mark = location => ({ location, target: 'pending', expectedRevision: 0, operationId: op(), layoutRevision: 1 });
+  assert.equal((await t.post('/api/bin', mark(m4), inspector)).status, 200);
+  assert.equal((await t.post('/api/bin', mark(m5), inspector)).status, 403);
 });

@@ -15,6 +15,10 @@ exports.main = createHandler(() => {
       auth: app.auth(), store: cloudStore(app.database()),
       catalog: JSON.parse(fs.readFileSync(path.join(privateDir, 'catalog.json'), 'utf8')),
       layout: JSON.parse(fs.readFileSync(path.join(privateDir, 'layout.json'), 'utf8')),
+      pilotBoard: {
+        catalog: JSON.parse(fs.readFileSync(path.join(privateDir, 'pilot-catalog.json'), 'utf8')),
+        layout: JSON.parse(fs.readFileSync(path.join(privateDir, 'pilot-layout.json'), 'utf8'))
+      },
       referenceImage: 'data:image/png;base64,' + fs.readFileSync(path.join(privateDir, 'rack-reference.png')).toString('base64')
     };
   }

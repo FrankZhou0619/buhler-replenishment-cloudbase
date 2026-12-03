@@ -65,7 +65,7 @@ test('order creation is atomic, uses server catalog and fixed administrator reci
   assert.equal(failed.status, 409); assert.equal((await t.invoke('/api/state')).data.bins[0].request_id, null);
   const created = await t.invoke('/api/requests', { locations: [catalog[0].BX], operationId: op(), recipients: 'attacker@example.invalid', items: [{ L: 'SPOOF' }] });
   const row = await t.store.get('orders', created.data.id);
-  assert.deepEqual(row.items, [catalog[0]]); assert.equal(row.recipient, 'one@example.invalid; two@example.invalid');
+  assert.deepEqual(row.items, [{ ...catalog[0], reported_by: 'Frank' }]); assert.equal(row.recipient, 'one@example.invalid; two@example.invalid');
 });
 test('all 257 bins fit one short transaction, and order snapshot survives replenishment', async () => {
   const t = setup(), locations = catalog.map(i => i.BX);
@@ -175,8 +175,9 @@ test('settings reject persisted tokens, malformed addresses and arbitrary recipi
   await t.settings(); const id = await t.order();
   assert.equal((await t.invoke(`/api/requests/${id}/send`, { apiToken: token, recipients: 'attacker@example.invalid' })).status, 409); assert.equal(t.calls.length, 0);
 });
-test('CSV preserves the five specified columns and escapes formula-like strings', () => {
-  const value = csv([{ L: '=1+2', M: 'a,"b"', N: 'M 6', BI: '10', BX: '1/1' }]);
+test('CSV includes the shortage reporter and escapes formula-like strings', () => {
+  const value = csv([{ L: '=1+2', M: 'a,"b"', N: 'M 6', BI: '10', BX: '1/1', reported_by: 'Frank' }]);
   assert.ok(value.startsWith('\ufeff')); assert.ok(value.includes('"\'=1+2"')); assert.ok(value.includes('"a,""b"""'));
-  assert.equal(value.split('\r\n')[0].split(',').length, 5);
+  assert.ok(value.includes('Frank'));
+  assert.equal(value.split('\r\n')[0].split(',').length, 6);
 });

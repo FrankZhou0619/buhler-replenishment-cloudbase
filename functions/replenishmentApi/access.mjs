@@ -1,11 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { permits, roleLabels } from '../../shared/access.mjs';
+import { assignableRoles, permits, roleLabels } from '../../shared/access.mjs';
 import { fail } from './app-error.mjs';
 
 const groupKeys = [
   ['APP_ADMIN_UIDS', 'admin'], ['APP_INSPECTOR_UIDS', 'inspector'],
   ['APP_REFILL_UIDS', 'refill'], ['APP_ALLOWED_UIDS', 'operator']
 ];
+const legacyScopes = ['M4', 'M5'];
 const directoryId = 'access-directory';
 const faceReferenceId = uid => 'face-reference-' + createHash('sha256').update(uid).digest('hex');
 const uidText = value => typeof value === 'string' ? value.trim() : '';
@@ -17,10 +18,11 @@ const freshFace = (allowed = false) => ({
 const getMember = (directory, uid) => directory.members.find(member => member.uid === uid);
 const publicMember = member => ({
   uid: member.uid, username: member.username, label: member.label, role: member.role, enabled: member.enabled,
+  rackScopes: member.rackScopes ?? null,
   faceStatus: member.face.authId ? 'bound' : member.face.allowed ? 'ready' : 'off', enrolledAt: member.face.enrolledAt
 });
 
-export function createAccess({ store, config = {}, clock = () => new Date().toISOString() }) {
+export function createAccess({ store, config = {}, clock = () => new Date().toISOString(), getScopes = async () => ({ scopeOptions: legacyScopes.map(key => ({ key, label: key, kind: 'rack' })) }) }) {
   const rescueAdmins = new Set();
   const legacy = new Map();
   let labels = {};
@@ -76,18 +78,18 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
       const member = faceConfigured && directory.members.find(row => row.enabled && row.face.allowed &&
         row.face.authId === custom && row.face.consentVersion === noticeVersion);
       fail(!member, '刷脸登录已失效，请使用账号密码重新登录。', 401);
-      return { uid: member.uid, role: effectiveRole(member), label: member.label, authMethod: 'face', faceAuthId: custom };
+      return { uid: member.uid, role: effectiveRole(member), label: member.label, authMethod: 'face', faceAuthId: custom, rackScopes: member.rackScopes ?? null };
     }
     const member = effectiveMember(directory, String(identity.uid));
     fail(!member?.enabled, '此账号未加入权限组或已停用，请联系管理员。', 403);
-    return { uid: member.uid, role: effectiveRole(member), label: member.label, authMethod: 'password' };
+    return { uid: member.uid, role: effectiveRole(member), label: member.label, authMethod: 'password', rackScopes: member.rackScopes ?? null };
   }
 
-  function directoryView(directory) {
+  async function directoryView(directory, target = store) {
     const members = new Map([...legacy].filter(([uid]) => legacyMember(directory, uid)));
     for (const member of directory.members) members.set(member.uid, member);
     return {
-      revision: directory.revision, faceConfigured,
+      revision: directory.revision, faceConfigured, ...await getScopes(target),
       members: [...members.values()].map(member => ({
         ...publicMember(member), role: effectiveRole(member), protected: rescueAdmins.has(member.uid)
       })),
@@ -101,7 +103,7 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     return directoryView(directory);
   }
 
-  async function editMember(actor, input, { upsert = false } = {}) {
+  function prepareMember(directory, input, upsert, scopeKeys) {
     const uid = uidText(input.uid);
     const originalUid = upsert ? uid : input.originalUid === null ? null : uidText(input.originalUid);
     const username = typeof input.username === 'string' ? input.username.trim() : '';
@@ -109,36 +111,94 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     const label = typeof input.label === 'string' ? input.label.trim() : '';
     fail(!/^[a-zA-Z0-9_.-]{4,128}$/.test(uid) || !usernameKey || usernameKey.length > 128 || /[\p{C}\s]/u.test(usernameKey) || !label || label.length > 60, '请填写完整用户 UID、CloudBase 登录账号与姓名。');
     fail(!Object.hasOwn(roleLabels, input.role) || typeof input.enabled !== 'boolean', '请填写有效的权限组与启用状态。');
+    const scopes = input.rackScopes;
     fail(originalUid === '', '请选择要编辑的人员。');
+    const uidChanged = originalUid !== null && originalUid !== uid;
+    fail(uidChanged && rescueAdmins.has(originalUid), '由 APP_ADMIN_UIDS 授权的管理员 UID 须在云函数配置中管理。', 403);
+    const stored = getMember(directory, originalUid);
+    const current = stored || legacyMember(directory, originalUid);
+    const allowedScopes = new Set([...scopeKeys, ...(current?.rackScopes ?? [])]);
+    fail(scopes !== undefined && (!Array.isArray(scopes) || new Set(scopes).size !== scopes.length ||
+      scopes.some(key => typeof key !== 'string' || !allowedScopes.has(key))), '请选择有效的线体或货架范围。');
+    fail(!Object.hasOwn(assignableRoles, input.role) && current?.role !== input.role, '请选择新版权限组。');
+    fail(input.role === 'admin' && (current?.role !== 'admin' || uidChanged) && !rescueAdmins.has(uid),
+      '新增最高管理员请使用 APP_ADMIN_UIDS。', 403);
+    fail(!upsert && originalUid !== null && !current, '该人员已移除，请刷新名单。', 404);
+    fail(originalUid !== uid && effectiveMember(directory, uid), '该 UID 已关联其他人员。请核对后重新输入。', 409);
+    fail(rescueAdmins.has(uid) && (!input.enabled || input.role !== 'admin'), '由 APP_ADMIN_UIDS 授权的管理员须在云函数配置中管理。');
+    fail(directory.members.some(row => row.uid !== originalUid && normalizeUsername(row.username) === usernameKey), '登录账号已关联到其他人员。', 409);
+
+    const member = {
+      uid, username, label, role: input.role, enabled: input.enabled,
+      ...(scopes !== undefined ? { rackScopes: scopes } : current?.rackScopes ? { rackScopes: current.rackScopes } : !current ? { rackScopes: [] } : {}),
+      face: input.enabled && !uidChanged ? current?.face || freshFace() : freshFace()
+    };
+    return { uid, originalUid, uidChanged, stored, current, member };
+  }
+
+  async function applyMember(tx, directory, actor, update, upsert) {
+    const { uid, originalUid, uidChanged, stored, current, member } = update;
+    if (uidChanged) await revokeMembership(tx, directory, current);
+    else if (!member.enabled && current?.face.authId) await tx.set('state', faceReferenceId(uid), { erasedAt: clock() });
+    directory.members = stored
+      ? directory.members.map(row => row.uid === originalUid ? member : row)
+      : [...directory.members, member];
+    const action = uidChanged ? '更正 UID' : (upsert ? stored : current) ? '更新人员权限' : '加入权限组';
+    recordChange(directory, actor.uid, uid, action, uidChanged ? originalUid : undefined);
+  }
+
+  async function editMember(actor, input, { upsert = false } = {}) {
     return store.transaction(async tx => {
       const directory = await read(tx);
       requireAdmin(directory, actor);
       fail(input.revision !== directory.revision, '人员设置已更新，请刷新后再保存。', 409);
-      const uidChanged = originalUid !== null && originalUid !== uid;
-      fail(uidChanged && rescueAdmins.has(originalUid), '由 APP_ADMIN_UIDS 授权的管理员 UID 须在云函数配置中管理。', 403);
-      const stored = getMember(directory, originalUid);
-      const current = stored || legacyMember(directory, originalUid);
-      fail(!upsert && originalUid !== null && !current, '该人员已移除，请刷新名单。', 404);
-      fail(originalUid !== uid && effectiveMember(directory, uid), '该 UID 已关联其他人员。请核对后重新输入。', 409);
-      fail(rescueAdmins.has(uid) && (!input.enabled || input.role !== 'admin'), '由 APP_ADMIN_UIDS 授权的管理员须在云函数配置中管理。');
-      fail(directory.members.some(row => row.uid !== originalUid && normalizeUsername(row.username) === usernameKey), '登录账号已关联到其他人员。', 409);
-
-      const member = {
-        uid, username, label, role: input.role, enabled: input.enabled,
-        face: input.enabled && !uidChanged ? current?.face || freshFace() : freshFace()
-      };
-      if (uidChanged) await revokeMembership(tx, directory, current);
-      else if (!input.enabled && current?.face.authId) await tx.set('state', faceReferenceId(uid), { erasedAt: clock() });
-
-      directory.members = stored
-        ? directory.members.map(row => row.uid === originalUid ? member : row)
-        : [...directory.members, member];
-      const previouslyAssigned = upsert ? stored : current;
-      const action = uidChanged ? '更正 UID' : previouslyAssigned ? '更新人员权限' : '加入权限组';
-      recordChange(directory, actor.uid, uid, action, uidChanged ? originalUid : undefined);
+      const { scopeOptions } = await getScopes(tx);
+      const update = prepareMember(directory, input, upsert, scopeOptions.map(option => option.key));
+      await applyMember(tx, directory, actor, update, upsert);
       await tx.set('state', directoryId, directory);
-      return upsert ? { member: publicMember(member), revision: directory.revision } : directoryView(directory);
+      return upsert ? { member: publicMember(update.member), revision: directory.revision } : directoryView(directory, tx);
     });
+  }
+
+  async function importMembers(actor, input) {
+    fail(!['preview', 'commit'].includes(input.step) || !Array.isArray(input.rows) || !input.rows.length || input.rows.length > 25,
+      '每批请选择 1–25 位人员。');
+    const inspect = async (target, commit) => {
+      const directory = await read(target);
+      requireAdmin(directory, actor);
+      if (commit) fail(input.revision !== directory.revision, '人员设置已更新，请重新预检。', 409);
+      const { scopeOptions } = await getScopes(target);
+      const scopeKeys = scopeOptions.map(option => option.key);
+      const uids = new Set(), names = new Set(), entries = [], errors = [];
+      for (const [index, row] of input.rows.entries()) {
+        try {
+          const uid = uidText(row?.uid), name = normalizeUsername(row?.username);
+          fail(!row || row.role === 'admin' || effectiveMember(directory, uid)?.role === 'admin',
+            '最高管理员通过云函数配置管理。');
+          fail(!Object.hasOwn(assignableRoles, row.role) || !Array.isArray(row.rackScopes), '请选择业务角色和货架范围。');
+          fail(uids.has(uid) || names.has(name), '本批次出现重复 UID 或登录名。');
+          const update = prepareMember(directory, row, true, scopeKeys);
+          entries.push(update);
+          uids.add(uid);
+          names.add(name);
+        } catch (error) {
+          if (typeof error?.status !== 'number') throw error;
+          errors.push({ row: index + 2, message: error.message });
+        }
+      }
+      if (!commit) return {
+        revision: directory.revision, errors,
+        entries: entries.map(({ current, member }) => ({
+          uid: member.uid, label: member.label, username: member.username, role: member.role,
+          rackScopes: member.rackScopes, enabled: member.enabled, action: current ? '更新' : '新增'
+        }))
+      };
+      fail(errors.length > 0, '预检有错误，请修改导入内容后重试。', 409);
+      for (const entry of entries) await applyMember(target, directory, actor, entry, true);
+      await target.set('state', directoryId, directory);
+      return directoryView(directory, target);
+    };
+    return input.step === 'commit' ? store.transaction(tx => inspect(tx, true)) : inspect(store, false);
   }
 
   async function removeMember(actor, input) {
@@ -155,7 +215,7 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
       directory.members = directory.members.filter(row => row.uid !== uid);
       recordChange(directory, actor.uid, uid, '删除人员');
       await tx.set('state', directoryId, directory);
-      return directoryView(directory);
+      return directoryView(directory, tx);
     });
   }
 
@@ -221,7 +281,7 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
   }
 
   return {
-    configured, faceConfigured, notice, noticeVersion, read, authorize, overview, editMember, removeMember, editFace, ownFace,
+    configured, faceConfigured, notice, noticeVersion, read, authorize, overview, editMember, importMembers, removeMember, editFace, ownFace,
     enrollmentMember, saveReference, loginMember, faceReferenceId
   };
 }

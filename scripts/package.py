@@ -161,6 +161,7 @@ if args.layout_example:
 (release / '先读我.txt').write_text(
     f'CloudBase 上海部署包 {version}（{release_date}）\n\n'
     '双击打开“操作说明.html”。先更新看板，再按需配置刷脸。电脑无需安装 Node.js。\n\n'
+    '线体和货架授权需要同时更新业务云函数与前端，请按下面顺序更新。\n\n'
     '先将 02-replenishmentApi.zip 上传到现有的 replenishmentApi 函数并点击部署。'
     f'使用 health.json 验证，正常版本号是 cloudbase-{version}。\n\n'
     '再将 01-frontend.zip 解压后上传静态网站文件，最后覆盖 index.html。保留已配置的 config.json。\n\n'
@@ -178,8 +179,6 @@ manifest = {
     'live_arims_verified': False,
     'real_email_sent': False,
     'free_trial_mail_compatible': False,
-    'test_site_version': 13,
-    'test_site_commit': '97536a81506577f9ddb4a458711dde2147a7ed1f',
     'sha256': {
         file.name: hashlib.sha256(file.read_bytes()).hexdigest()
         for file in sorted(release.iterdir()) if file.is_file() and file.name != 'checksums.json'

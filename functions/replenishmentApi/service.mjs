@@ -4,9 +4,11 @@ import { invokeArims } from './arims.mjs';
 import { compareLocation, LayoutError, MAX_LAYOUT_BYTES, MAX_LAYOUT_ITEMS, pendingConflicts, validateCatalog, validateLayout } from '../../shared/board-layout.mjs';
 import { API_VERSION } from './version.mjs';
 import { createAccess } from './access.mjs';
+import { createRackAccess } from './rack-access.mjs';
 import { createFaceProtocol } from './face-protocol.mjs';
 import { AppError, fail } from './app-error.mjs';
 import { permits } from '../../shared/access.mjs';
+import { inventoryBodyLimit, inventoryMeta, inventorySources, replenishmentStock, validateInventoryImport, vmiStock } from '../../shared/inventory.mjs';
 import { fiveSActions, fiveSHistoryLimit } from '../../shared/five-s.mjs';
 
 export { AppError } from './app-error.mjs';
@@ -42,22 +44,41 @@ const columns = ['L', 'M', 'N', 'BI', 'BX'];
 const headings = ['客户物料号 (L)', '物料描述 (M)', '规格 (N)', '补料数量 (BI)', '料盒位置 (BX)'];
 export function csv(items) {
   const cell = value => { const s = String(value ?? ''); return '"' + (/^[=+@\-\t\r]/.test(s) ? "'" + s : s).replaceAll('"', '""') + '"'; };
-  return '\ufeff' + [headings, ...items.map(item => columns.map(k => item[k]))].map(row => row.map(cell).join(',')).join('\r\n');
+  return '\ufeff' + [[...headings, '报缺人'], ...items.map(item => [...columns.map(k => item[k]), item.reported_by || '未记录'])].map(row => row.map(cell).join(',')).join('\r\n');
 }
 function mailText(order) {
-  return `Bühler Wuxi 线边仓补料清单\n单号：${order.id}\n创建时间：${order.created_at}\n巡检人员：${order.created_by}\n共 ${order.items.length} 个料盒需要补料。\n\n` + order.items.map(i => `库位 (BX)：${i.BX}\n客户物料号 (L)：${i.L}\n物料描述 (M)：${i.M}\n规格 (N)：${i.N}\n补料数量 (BI)：${i.BI}`).join('\n\n') + '\n\n补料数量取自原表BI，不是实时库存。请按库位补料并在终端确认补满。';
+  return `Bühler Wuxi 线边仓补料清单\n单号：${order.id}\n创建时间：${order.created_at}\n制单人：${order.created_by}\n共 ${order.items.length} 个料盒需要补料。\n\n` + order.items.map(i => `库位 (BX)：${i.BX}\n报缺人：${i.reported_by || '未记录'}\n客户物料号 (L)：${i.L}\n物料描述 (M)：${i.M}\n规格 (N)：${i.N}\n补料数量 (BI)：${i.BI}`).join('\n\n') + '\n\n补料数量取自原表BI，不是实时库存。请按库位补料并在终端确认补满。';
 }
-function publicOrder(order) {
-  return { id: order.id, created_at: order.created_at, created_by: order.created_by, items: order.items, status: order.status, recipient: order.recipient, error: order.error, sent_at: order.sent_at, completed_count: order.completed_locations.length, deliveries: (order.deliveries || []).map(d => ({ recipient: d.recipient, status: d.status, error: d.error, sent_at: d.sent_at })) };
+function publicOrder(order, stock) {
+  const completed = new Set(order.completed_locations);
+  const items = order.items.map(item => ({ ...item, replenishment_state: completed.has(item.BX) ? 'completed' : stock(item) }));
+  return { id: order.id, created_at: order.created_at, created_by: order.created_by, items, status: order.status, recipient: order.recipient, error: order.error, sent_at: order.sent_at, completed_count: order.completed_locations.length, deliveries: (order.deliveries || []).map(d => ({ recipient: d.recipient, status: d.status, error: d.error, sent_at: d.sent_at })) };
 }
 
-export function createService({ store, catalog, layout, referenceImage, config = {}, fetchImpl = fetch, clock = () => new Date().toISOString() }) {
+export function createService({ store, catalog, layout, referenceImage, pilotBoard, config = {}, fetchImpl = fetch, clock = () => new Date().toISOString() }) {
   const defaultBoard = { catalog, layout, referenceImage, layoutRevision: 0, layoutSource: 'Bühler Wuxi 物料主表' };
   const boardForState = state => state.board ? { ...state.board, referenceImage: '' } : defaultBoard;
+  const rackAccess = createRackAccess(config);
+  const restricted = (board, actor) => actor.role !== 'admin' && (Array.isArray(actor.rackScopes) || board.pilot === true);
+  function scopedBoard(board, actor) {
+    if (!restricted(board, actor)) return board;
+    const allowedRacks = rackAccess.allowedRacks(board, actor.rackScopes ?? []);
+    const layout = board.layout.filter(({ rack }) => allowedRacks.has(rack));
+    const locations = new Set(layout.flatMap(({ cells }) => cells.map(({ location }) => location)));
+    return { ...board, layout, catalog: board.catalog.filter(item => locations.has(item.BX)), referenceImage: '' };
+  }
+  function requireScopedLocations(board, actor, locations) {
+    if (!restricted(board, actor)) return;
+    const allowed = new Set(scopedBoard(board, actor).catalog.map(item => item.BX));
+    fail(locations.some(location => !allowed.has(location)), '当前账号没有该货架权限。', 403);
+  }
   const requireLayoutRevision = (board, revision) => {
     fail((revision ?? 0) !== board.layoutRevision, '货架布局已更新，请刷新看板后再操作。', 409);
   };
-  const access = createAccess({ store, config, clock });
+  const access = createAccess({ store, config, clock, async getScopes(target) {
+    const board = boardForState(await current(target));
+    return { scopeOptions: rackAccess.scopeOptions(board), invalidLineConfig: rackAccess.invalidLineConfig };
+  } });
   const face = createFaceProtocol({ store, access, now: () => Date.parse(clock()) });
   const settings = state => ({ recipients: state.settings.recipients || '', mailFrom: state.settings.mailFrom ?? config.MAIL_FROM ?? '', mailFromName: state.settings.mailFromName ?? config.MAIL_FROM_NAME ?? 'Bühler 补料看板' });
   const current = async target => clone(await target.get('state', 'current') || initialState());
@@ -74,7 +95,12 @@ export function createService({ store, catalog, layout, referenceImage, config =
     bin.updated_at = now;
     bin.updated_by = actor.label;
     bin.reported_by_uid = target === 'pending' ? actor.uid : null;
-    if (target === 'pending') bin.marked_at = now;
+    if (target === 'pending') {
+      bin.marked_at = now;
+      bin.reported_by = actor.label;
+    } else if (target === 'cancel') {
+      bin.marked_at = null;
+    }
     if (target !== 'full') bin.request_id = null;
     state.bins[bin.location] = bin;
     addEvent(state, audit(actor, now, id, target, bin.location, bin.request_id || ''));
@@ -82,7 +108,9 @@ export function createService({ store, catalog, layout, referenceImage, config =
   async function recordRefill(tx, state, requestId, locations, now) {
     const today = date8(now);
     const count = state.dailyCompleted.date === today ? state.dailyCompleted.count : 0;
-    state.dailyCompleted = { date: today, count: count + locations.length };
+    const byLocation = state.dailyCompleted.date === today ? { ...state.dailyCompleted.byLocation } : {};
+    for (const location of locations) byLocation[location] = (byLocation[location] || 0) + 1;
+    state.dailyCompleted = { date: today, count: count + locations.length, byLocation };
     if (!requestId) return;
     const order = await tx.get('orders', requestId);
     if (!order) return;
@@ -93,8 +121,10 @@ export function createService({ store, catalog, layout, referenceImage, config =
     requireLayoutRevision(board, revision);
     fail(!Number.isSafeInteger(rack) || !board.layout.some(item => item.rack === rack), '请选择当前布局中的货架。');
   }
-  async function readFiveS(b) {
-    const board = boardForState(await current(store));
+  async function readFiveS(b, actor) {
+    const active = boardForState(await current(store));
+    const board = scopedBoard(active, actor);
+    fail(restricted(active, actor) && !board.layout.some(item => item.rack === b.rack), '当前账号没有该货架权限。', 403);
     requireFiveSRack(board, b.rack, b.layoutRevision);
     const [overview, record] = await Promise.all([
       store.get('state', fiveSOverviewId), store.get('state', fiveSRackId(b.rack))
@@ -115,9 +145,11 @@ export function createService({ store, catalog, layout, referenceImage, config =
     const { rack, action, layoutRevision } = b;
     const fingerprint = digest({ scope: 'five-s', rack, action, layoutRevision, expectedId, note });
     return store.transaction(async tx => {
+      const board = boardForState(await current(tx));
+      fail(restricted(board, actor) && !scopedBoard(board, actor).layout.some(item => item.rack === rack), '当前账号没有该货架权限。', 403);
       const previous = replay(await tx.get('ops', id), actor, fingerprint);
       if (previous) return previous;
-      requireFiveSRack(boardForState(await current(tx)), rack, layoutRevision);
+      requireFiveSRack(board, rack, layoutRevision);
       const rackId = fiveSRackId(rack);
       const history = (await tx.get('state', rackId))?.history || [];
       const latest = history[0];
@@ -133,20 +165,46 @@ export function createService({ store, catalog, layout, referenceImage, config =
       return result;
     });
   }
-  const snapshot = async knownLayoutRevision => {
+  const snapshot = async (knownLayoutRevision, actor) => {
     const state = await current(store), orders = await store.orders(state.orderIds.slice(0, 100));
-    const board = boardForState(state);
-    return { bins: Object.values(state.bins), orders: orders.filter(Boolean).map(publicOrder), events: state.events, ...settings(state), mailTokenConfigured: Boolean(config.MAILERSEND_API_KEY), mailReady: Boolean(config.MAILERSEND_API_KEY && settings(state).mailFrom), serverTime: clock(), todayCompleted: state.dailyCompleted.date === date8(clock()) ? state.dailyCompleted.count : 0,
+    const board = scopedBoard(boardForState(state), actor);
+    const allowed = new Set(board.catalog.map(item => item.BX));
+    const scoped = restricted(board, actor);
+    const todayCompleted = scoped
+      ? (state.dailyCompleted.date === date8(clock()) ? Object.entries(state.dailyCompleted.byLocation || {}).reduce((sum, [location, count]) => sum + (allowed.has(location) ? count : 0), 0) : 0)
+      : state.dailyCompleted.date === date8(clock()) ? state.dailyCompleted.count : 0;
+    const boardItems = new Map(board.catalog.map(item => [item.BX, item]));
+    const visibleBins = Object.values(state.bins).filter(bin => !scoped || allowed.has(bin.location));
+    const visibleOrders = orders.filter(order => order && (!scoped || order.items.every(item => allowed.has(item.BX))));
+    const visibleOrderIds = new Set(visibleOrders.map(order => order.id));
+    const events = scoped ? state.events.filter(event => {
+      if (event.location) return allowed.has(event.location);
+      if (event.action === 'request') return visibleOrderIds.has(event.id);
+      if (event.action === 'email') return visibleOrderIds.has(event.detail.split(' → ')[0]);
+      return false;
+    }) : state.events;
+    const [vmi, shanghai] = visibleBins.some(bin => bin.status === 'pending') ||
+      visibleOrders.some(order => order.completed_locations.length < order.items.length)
+      ? await Promise.all(inventorySources.map(source => store.get('state', inventoryId(source)))) : [null, null];
+    const stock = replenishmentStock(vmi, shanghai);
+    return {
+      bins: visibleBins.map(bin => ({
+        ...bin, replenishment_state: bin.status === 'pending' ? stock(boardItems.get(bin.location) || {}) : 'idle'
+      })),
+      orders: visibleOrders.map(order => publicOrder(order, stock)),
+      events, ...settings(state), mailTokenConfigured: Boolean(config.MAILERSEND_API_KEY),
+      mailReady: Boolean(config.MAILERSEND_API_KEY && settings(state).mailFrom), serverTime: clock(), todayCompleted,
       layoutRevision: board.layoutRevision,
-      ...(Number.isInteger(knownLayoutRevision) && knownLayoutRevision !== board.layoutRevision ? { board: clone(board) } : {})
+      ...(actor.role !== 'admin' || (Number.isInteger(knownLayoutRevision) && knownLayoutRevision !== board.layoutRevision) ? { board: clone(board) } : {})
     };
   };
-  async function saveLayout(b, actor) {
+  async function saveLayout(b, actor, usePilot = false) {
     fail(actor.role !== 'admin', '只有管理员可以发布货架配置。', 403);
     fail(!Number.isSafeInteger(b.layoutRevision) || b.layoutRevision < 0, '缺少有效的布局版本。');
-    const nextCatalog = validateCatalog(b.catalog);
-    const nextLayout = validateLayout(b.layout, nextCatalog);
-    const layoutSource = typeof b.source === 'string' ? b.source.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120) : '';
+    fail(usePilot && !pilotBoard, '本部署包未配置试点布局。', 503);
+    const nextCatalog = usePilot ? pilotBoard.catalog : validateCatalog(b.catalog);
+    const nextLayout = usePilot ? pilotBoard.layout : validateLayout(b.layout, nextCatalog);
+    const layoutSource = usePilot ? 'Bühler Wuxi · M4/M5 试点布局' : typeof b.source === 'string' ? b.source.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 120) : '';
     fail(!layoutSource, '缺少导入文件名称。');
     const operationId = opId(b.operationId);
     const fingerprint = digest({ action: 'layout', revision: b.layoutRevision, nextCatalog, nextLayout, layoutSource });
@@ -166,7 +224,7 @@ export function createService({ store, catalog, layout, referenceImage, config =
         if (!after.has(location) || before.get(location)?.L !== after.get(location).L) delete state.bins[location];
       }
       const layoutRevision = active.layoutRevision + 1;
-      state.board = { catalog: nextCatalog, layout: nextLayout, layoutRevision, layoutSource };
+      state.board = { catalog: nextCatalog, layout: nextLayout, layoutRevision, layoutSource, pilot: usePilot };
       addEvent(state, audit(actor, now, operationId, 'layout', '', `布局 v${layoutRevision} · ${nextLayout.length} 组货架 · ${nextCatalog.length} 个库位`));
       const result = { ok: true, layoutRevision };
       await tx.set('state', 'current', state);
@@ -179,14 +237,16 @@ export function createService({ store, catalog, layout, referenceImage, config =
     fail(!permits(actor.role, b.target === 'full' ? 'refill' : 'report'), '此账号没有执行该操作的权限。', 403);
     const id = opId(b.operationId), now = clock(), fingerprint = digest({ action: 'bin', location: b.location, target: b.target, revision: b.expectedRevision, layoutRevision: b.layoutRevision });
     return store.transaction(async tx => {
-      const previous = replay(await tx.get('ops', id), actor, fingerprint); if (previous) return previous;
       const state = await current(tx), board = boardForState(state);
+      requireScopedLocations(board, actor, [b.location]);
+      const previous = replay(await tx.get('ops', id), actor, fingerprint);
+      if (previous) return previous;
       requireLayoutRevision(board, b.layoutRevision);
       fail(!board.catalog.some(item => item.BX === b.location), '库位不在当前物料表中。');
       const bin = clone(state.bins[b.location] || defaultBin(b.location));
       fail(bin.revision !== b.expectedRevision || bin.status !== (b.target === 'pending' ? 'full' : 'pending'), '料盒已被其他人更新，请刷新后重试。', 409);
       fail(b.target === 'cancel' && bin.request_id, '已生成补料单，请在补料模式确认补满。', 409);
-      fail(b.target === 'cancel' && !permits(actor.role, 'cancelOthers') && bin.reported_by_uid !== actor.uid, '只能撤销本人尚未生成清单的报缺。', 403);
+      fail(b.target === 'cancel' && bin.reported_by_uid !== actor.uid, '只能撤销本人尚未生成清单的报缺。', 403);
       if (b.target === 'full') await recordRefill(tx, state, bin.request_id, [b.location], now);
       updateBin(state, bin, b.target, actor, now, id);
       const result = { ok: true, bin };
@@ -205,9 +265,10 @@ export function createService({ store, catalog, layout, referenceImage, config =
     const id = opId(b.operationId), now = clock();
     const fingerprint = digest({ action: 'confirm-bins', targets, layoutRevision: b.layoutRevision });
     return store.transaction(async tx => {
+      const state = await current(tx), board = boardForState(state);
+      requireScopedLocations(board, actor, locations);
       const previous = replay(await tx.get('ops', id), actor, fingerprint);
       if (previous) return previous;
-      const state = await current(tx), board = boardForState(state);
       requireLayoutRevision(board, b.layoutRevision);
       const allowed = new Set(board.catalog.map(item => item.BX));
       const bins = targets.map(({ location, expectedRevision }) => {
@@ -227,19 +288,52 @@ export function createService({ store, catalog, layout, referenceImage, config =
       return result;
     });
   }
+  async function cancelBins(b, actor) {
+    fail(!permits(actor.role, 'cancelOthers'), '此账号没有批量撤销权限。', 403);
+    fail(!Array.isArray(b.targets) || !b.targets.length || b.targets.length > MAX_LAYOUT_ITEMS ||
+      b.targets.some(t => typeof t?.location !== 'string' || !Number.isSafeInteger(t.revision) || t.revision < 0), '请选择待下发的库位。');
+    const targets = b.targets.map(({ location, revision }) => ({ location, revision }));
+    fail(new Set(targets.map(t => t.location)).size !== targets.length, '库位不能重复。');
+    const id = opId(b.operationId), now = clock();
+    const fingerprint = digest({ action: 'cancel-bins', targets, layoutRevision: b.layoutRevision });
+    return store.transaction(async tx => {
+      const state = await current(tx), board = boardForState(state);
+      requireScopedLocations(board, actor, targets.map(t => t.location));
+      const previous = replay(await tx.get('ops', id), actor, fingerprint);
+      if (previous) return previous;
+      requireLayoutRevision(board, b.layoutRevision);
+      const allowed = new Set(board.catalog.map(item => item.BX));
+      const bins = targets.map(({ location, revision }) => {
+        const bin = state.bins[location];
+        fail(!allowed.has(location) || bin?.status !== 'pending' || bin.revision !== revision || bin.request_id,
+          '只能撤销尚未下发的报缺，请刷新并重新选择。', 409);
+        return bin;
+      });
+      bins.forEach((bin, index) => updateBin(state, bin, 'cancel', actor, now, `${id}-${index}`));
+      const result = { ok: true, count: bins.length };
+      await tx.set('state', 'current', state);
+      await tx.set('ops', id, { actor_uid: actor.uid, fingerprint, created_at: now, result });
+      return result;
+    });
+  }
   async function createOrder(b, actor) {
     fail(!permits(actor.role, 'dispatch'), '此账号没有生成补料清单的权限。', 403);
     const operationId = opId(b.operationId), id = `BR-${operationId}`, now = clock();
     fail(!Array.isArray(b.locations) || !b.locations.length || b.locations.length > MAX_LAYOUT_ITEMS || new Set(b.locations).size !== b.locations.length || b.locations.some(v => typeof v !== 'string'), '请先标记有效的待补料盒。');
     const locations = [...b.locations].sort(compareLocation), fingerprint = digest({ action: 'order', locations, layoutRevision: b.layoutRevision });
     return store.transaction(async tx => {
-      const previous = replay(await tx.get('ops', operationId), actor, fingerprint); if (previous) return previous;
       const state = await current(tx), board = boardForState(state);
+      requireScopedLocations(board, actor, locations);
+      const previous = replay(await tx.get('ops', operationId), actor, fingerprint);
+      if (previous) return previous;
       requireLayoutRevision(board, b.layoutRevision);
       const itemMap = new Map(board.catalog.map(item => [item.BX, item]));
       fail(locations.some(loc => !itemMap.has(loc)), '部分库位已不在当前物料表中。');
       fail(locations.some(loc => state.bins[loc]?.status !== 'pending' || state.bins[loc].request_id), '部分料盒状态已更新，请刷新后生成。', 409);
-      const order = { id, created_at: now, created_by: actor.label, created_by_uid: actor.uid, items: locations.map(loc => clone(itemMap.get(loc))), status: 'prepared', recipient: settings(state).recipients, error: null, sent_at: null, completed_locations: [], deliveries: [] };
+      fail(!permits(actor.role, 'cancelOthers') && locations.some(loc => state.bins[loc].reported_by_uid !== actor.uid),
+        '只能下发本人报缺的物料。', 403);
+      const items = locations.map(loc => ({ ...itemMap.get(loc), reported_by: state.bins[loc].reported_by || state.bins[loc].updated_by || undefined }));
+      const order = { id, created_at: now, created_by: actor.label, created_by_uid: actor.uid, items, status: 'prepared', recipient: settings(state).recipients, error: null, sent_at: null, completed_locations: [], deliveries: [] };
       for (const loc of locations) { state.bins[loc].request_id = id; state.bins[loc].revision++; state.bins[loc].updated_at = now; }
       state.orderIds = [id, ...state.orderIds.filter(v => v !== id)].slice(0, 100);
       addEvent(state, audit(actor, now, id, 'request', '', `${locations.length} 个库位 · ${id}`));
@@ -256,9 +350,10 @@ export function createService({ store, catalog, layout, referenceImage, config =
     return { ok: true, ...value };
   }
   async function sendOrder(id, b, actor) {
-    fail(!permits(actor.role, 'dispatch'), '此账号没有发信权限。', 403);
+    fail(!permits(actor.role, 'sendMail'), '此账号没有发信权限。', 403);
     const existing = await store.get('orders', id);
     fail(!existing, '补料单不存在。', 404);
+    requireScopedLocations(boardForState(await current(store)), actor, existing.items.map(item => item.BX));
     if (existing.status === 'sent') return { ok: true, alreadySent: true };
     fail(['sending', 'uncertain'].includes(existing.status), '本单发送结果待核实，请先到邮件平台核对，避免重复通知。', 409);
     fail(b.apiToken !== undefined && typeof b.apiToken !== 'string', 'API Token格式无效。');
@@ -328,13 +423,40 @@ export function createService({ store, catalog, layout, referenceImage, config =
       return { mailResult: true, ok: allSent, error: row.error, warning, submitted: sent.length, total: targets.length };
     });
   }
+  const inventoryId = source => `warehouse-inventory-${source}`;
+  async function inventory(method, body, actor) {
+    fail(!permits(actor.role, 'importInventory'), '只有 Bossard 驻厂和最高管理员可导入库存。', 403);
+    if (method === 'GET' && body.detail === 'shanghai') {
+      const stock = await store.get('state', inventoryId('shanghai'));
+      return stock ? { ...inventoryMeta(stock), items: stock.items } : null;
+    }
+    if (method === 'GET') return Object.fromEntries(await Promise.all(inventorySources.map(async source =>
+      [source, inventoryMeta(await store.get('state', inventoryId(source)))]
+    )));
+    const input = validateInventoryImport(body);
+    fail(!input, '库存格式无效，请重新解析 Excel 后再导入。');
+    const { source, items, incomplete } = input;
+    const record = { importedAt: clock(), importedBy: actor.uid, items, incomplete };
+    await store.set('state', inventoryId(source), record);
+    return inventoryMeta(record);
+  }
+
+  async function inventoryDetail(body, actor) {
+    fail(typeof body.location !== 'string' || !body.location || body.location.length > 180, '请提供有效的库位。');
+    const board = scopedBoard(boardForState(await current(store)), actor);
+    const item = board.catalog.find(item => item.BX === body.location);
+    fail(!item, '当前账号无权查看该库位库存。', 403);
+    return vmiStock(await store.get('state', inventoryId('vmi')), item.L);
+  }
+
   return async function invoke(event, identity, startedAt = Date.now()) {
     try {
       fail(!event || typeof event !== 'object' || Array.isArray(event), '请求格式无效。');
       if (event.path === '/health' && event.method === 'GET') return { status: 200, data: { ok: true, version: API_VERSION, authorizationConfigured: access.configured } };
       const actor = await access.authorize(identity);
       const method = event.method, path = event.path, b = event.body || {};
-      const sizeLimit = method === 'POST' && path === '/api/layout' ? MAX_LAYOUT_BYTES : 65_536;
+      const sizeLimit = method === 'POST' && path === '/api/inventory' ? inventoryBodyLimit
+        : method === 'POST' && path === '/api/layout' ? MAX_LAYOUT_BYTES : 65_536;
       fail(typeof path !== 'string' || !['GET', 'POST'].includes(method) || typeof b !== 'object' || Array.isArray(b) || Buffer.byteLength(JSON.stringify(b)) > sizeLimit, '请求格式无效或内容超过大小限制。');
       if (method === 'POST' && path === '/api/arims') {
         fail(actor.role !== 'admin', 'ARIMS 接口调试仅对管理员开放。', 403);
@@ -343,13 +465,16 @@ export function createService({ store, catalog, layout, referenceImage, config =
       let data;
       if (method === 'GET' && path === '/api/bootstrap') {
         const { uid, role, label, authMethod } = actor;
-        data = { actor: { uid, role, label, authMethod }, ...clone(boardForState(await current(store))) };
+        data = { actor: { uid, role, label, authMethod }, ...clone(scopedBoard(boardForState(await current(store)), actor)) };
       }
-      else if (method === 'GET' && path === '/api/state') data = await snapshot(b.layoutRevision);
-      else if (method === 'GET' && path === '/api/five-s') data = await readFiveS(b);
+      else if (method === 'GET' && path === '/api/state') data = await snapshot(b.layoutRevision, actor);
+      else if (path === '/api/inventory') data = await inventory(method, b, actor);
+      else if (method === 'GET' && path === '/api/inventory/vmi') data = await inventoryDetail(b, actor);
+      else if (method === 'GET' && path === '/api/five-s') data = await readFiveS(b, actor);
       else if (method === 'POST' && path === '/api/five-s') data = await recordFiveS(b, actor);
       else if (method === 'GET' && path === '/api/access') data = await access.overview(actor);
       else if (method === 'POST' && path === '/api/access/member') data = await access.editMember(actor, b, { upsert: true });
+      else if (method === 'POST' && path === '/api/access/import') data = await access.importMembers(actor, b);
       else if (method === 'POST' && path === '/api/access/member/save') data = await access.editMember(actor, b);
       else if (method === 'POST' && path === '/api/access/member/remove') data = await access.removeMember(actor, b);
       else if (method === 'POST' && path === '/api/access/face') data = await access.editFace(actor, b);
@@ -357,8 +482,10 @@ export function createService({ store, catalog, layout, referenceImage, config =
       else if (method === 'POST' && path === '/api/face/enroll') data = await face.enrollmentGrant(actor, b);
       else if (method === 'POST' && path === '/api/face/withdraw') data = await access.editFace(actor, b, true);
       else if (method === 'POST' && path === '/api/layout') data = await saveLayout(b, actor);
+      else if (method === 'POST' && path === '/api/layout/pilot') data = await saveLayout(b, actor, true);
       else if (method === 'POST' && path === '/api/bin') data = await changeBin(b, actor);
       else if (method === 'POST' && path === '/api/bin/confirm') data = await confirmBins(b, actor);
+      else if (method === 'POST' && path === '/api/requests/cancel') data = await cancelBins(b, actor);
       else if (method === 'POST' && path === '/api/requests') data = await createOrder(b, actor);
       else if (method === 'POST' && path === '/api/settings') data = await saveSettings(b, actor);
       else if (method === 'POST' && /^\/api\/requests\/[A-Za-z0-9_-]{1,100}\/send$/.test(path)) data = await sendOrder(path.split('/')[3], b, actor);

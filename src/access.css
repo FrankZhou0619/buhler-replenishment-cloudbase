@@ -90,3 +90,7 @@
 .face-notice { padding: 11px 12px; border: 1px solid #e0e7ee; border-radius: 7px; color: #405873; }
 .face-notice p { margin-top: 6px; white-space: pre-wrap; line-height: 1.65; }
 @media (max-width: 620px) { .access-fields { grid-template-columns: 1fr; } }
+
+.access-import-summary { cursor: pointer; }
+.access-import-template { white-space: pre-wrap; overflow-wrap: anywhere; padding: 8px; background: #f0f5f8; }
+.access-import-input { display: block; width: 100%; margin: 6px 0; padding: 8px; border: 1px solid #cfdbe5; border-radius: 6px; }

@@ -13,6 +13,10 @@ const html = await readFile('dist/frontend/index.html', 'utf8');
 await writeFile('.preview/index.html', html.replaceAll(`app-v${version}-wuxi`, 'app'));
 const service = createService({
   store: memoryStore(), catalog: JSON.parse(await readFile('private/catalog.json')), layout: JSON.parse(await readFile('private/layout.json')),
+  pilotBoard: {
+    catalog: JSON.parse(await readFile('private/pilot-catalog.json')),
+    layout: JSON.parse(await readFile('private/pilot-layout.json'))
+  },
   referenceImage: 'data:image/png;base64,' + (await readFile('private/rack-reference.png')).toString('base64'),
   config: { APP_ADMIN_UIDS: 'preview-admin', APP_USER_LABELS: '{"preview-admin":"本地测试管理员"}',
     APP_FACE_ENABLED: '1', APP_FACE_NOTICE_VERSION: 'preview', APP_FACE_NOTICE: '此页使用模拟账号验证界面。' },

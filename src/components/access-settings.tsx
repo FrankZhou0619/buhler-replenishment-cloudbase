@@ -1,23 +1,25 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Camera, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
 import { apiFetch, faceGateway, faceLoginAvailable } from '@cloud-client';
-import { roleLabels, type Role } from '../../shared/access.mjs';
+import { assignableRoles, roleLabels, type Role } from '../../shared/access.mjs';
 import type { Actor } from '../lib/bootstrap';
 import FaceCapture from './face-capture';
 
 type FaceStatus = 'off' | 'ready' | 'bound';
-type MemberForm = { uid: string; username: string; label: string; role: Role; enabled: boolean };
-type Member = MemberForm & { faceStatus: FaceStatus; enrolledAt: string; protected: boolean };
-type Directory = { revision: number; faceConfigured: boolean; members: Member[]; changes: { actorUid: string; uid: string; previousUid?: string; action: string; at: string }[] };
+type ScopeOption = { key: string; label: string; kind: 'line' | 'rack' };
+type MemberForm = { uid: string; username: string; label: string; role: Role; enabled: boolean; rackScopes: string[] };
+type Member = Omit<MemberForm, 'rackScopes'> & { rackScopes: string[] | null; faceStatus: FaceStatus; enrolledAt: string; protected: boolean };
+type Directory = { revision: number; faceConfigured: boolean; scopeOptions?: ScopeOption[]; invalidLineConfig?: boolean; members: Member[]; changes: { actorUid: string; uid: string; previousUid?: string; action: string; at: string }[] };
 type Profile = {
   uid: string; username: string; label: string; status: FaceStatus; enrolledAt: string;
   canEnroll: boolean; faceConfigured: boolean; notice: string; noticeVersion: string; noticeChanged: boolean;
 };
 
+const defaultScopeOptions: ScopeOption[] = ['M4', 'M5'].map(key => ({ key, label: key, kind: 'rack' }));
 const faceLabels: Record<FaceStatus, string> = { off: '未开通', ready: '待本人录入', bound: '已绑定' };
-const newMember: MemberForm = { uid: '', username: '', label: '', role: 'worker', enabled: true };
+const newMember: MemberForm = { uid: '', username: '', label: '', role: 'worker', enabled: true, rackScopes: [] };
 const date = (value: string) => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : '—';
-const groupOptions = Object.entries(roleLabels) as [Role, string][];
+const groupOptions = Object.entries(assignableRoles) as [Role, string][];
 const failure = (value: unknown) => value instanceof Error ? value.message : '操作未完成，请重试。';
 
 async function accessApi<T>(path: string, body?: object): Promise<T> {
@@ -25,6 +27,69 @@ async function accessApi<T>(path: string, body?: object): Promise<T> {
   const result = await response.json();
   if (!response.ok) throw new Error(result?.error || '操作未完成，请重试。');
   return result;
+}
+
+const importHeader = 'UID\t登录用户名\t姓名\t权限组\t货架\t启用状态';
+type ImportPlan = { revision: number; errors: { row: number; message: string }[]; entries: (MemberForm & { action: string })[] };
+
+function importRows(text: string) {
+  const [header, ...lines] = text.replace(/^\uFEFF/, '').trimEnd().split(/\r?\n/);
+  if (header !== importHeader) throw new Error('请将示例表头和数据一起从 Excel 复制。UID 列请设为文本。');
+  if (!lines.length || lines.length > 25) throw new Error('每批导入 1–25 位人员。');
+  return lines.map((line, index) => {
+    const fields = line.split('\t').map(value => value.trim());
+    const [uid, username, label, roleLabel, rackList, status] = fields;
+    const role = groupOptions.find(([key, name]) => name === roleLabel || key === roleLabel)?.[0];
+    if (fields.length !== 6 || !role || !['启用', '停用'].includes(status)) {
+      throw new Error(`第 ${index + 2} 行的列数、权限组或启用状态无效。`);
+    }
+    return { uid, username, label, role, rackScopes: rackList ? rackList.split(/[、,，\s]+/) : [], enabled: status === '启用' };
+  });
+}
+
+function MemberImport({ onSaved }: { onSaved(directory: Directory): void }) {
+  const [text, setText] = useState('');
+  const [plan, setPlan] = useState<ImportPlan | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [saved, setSaved] = useState(false);
+  async function run(step: 'preview' | 'commit') {
+    setBusy(true);
+    setSaved(false);
+    setError('');
+    try {
+      const rows = importRows(text);
+      if (step === 'preview') setPlan(await accessApi<ImportPlan>('/api/access/import', { step, rows }));
+      else {
+        if (!plan || plan.errors.length) return;
+        onSaved(await accessApi<Directory>('/api/access/import', { step, rows, revision: plan.revision }));
+        setPlan(null);
+        setText('');
+        setSaved(true);
+      }
+    } catch (e) { setError(failure(e)); setPlan(null); }
+    finally { setBusy(false); }
+  }
+  return <details className="surface">
+    <summary className="access-message access-import-summary">批量导入已开通人员</summary>
+    <div className="access-form">
+      <p>从 Excel 连同表头复制，每次最多 25 人。先在 CloudBase 开通账号，UID 列请设为文本。货架列可填 M4、M5、rack:45 或 line:一线，多个范围用逗号分隔。留空表示没有货架权限。</p>
+      <pre className="access-import-template">{importHeader}</pre>
+      <label>粘贴 Excel 表格<textarea className="access-import-input" rows={4} value={text} disabled={busy} onChange={e => { setText(e.target.value); setPlan(null); setSaved(false); }} /></label>
+      <div className="face-actions">
+        <button type="button" className="secondary-button" disabled={busy || !text} onClick={() => run('preview')}>预检</button>
+        <button type="button" className="primary-button" disabled={busy || !plan?.entries.length || !!plan.errors.length} onClick={() => run('commit')}>确认导入</button>
+      </div>
+      {error && <p className="access-message login-error" role="alert">{error}</p>}
+      {saved && <p role="status">批量授权已保存。</p>}
+      {plan?.errors.map(item => <p key={item.row} role="alert">第 {item.row} 行 · {item.message}</p>)}
+      {plan && <div className="table-scroll"><table>
+        <thead><tr><th>变更</th><th>姓名与 UID</th><th>角色</th><th>货架</th><th>状态</th></tr></thead>
+        <tbody>{plan.entries.map(entry => <tr key={entry.uid}><td>{entry.action}</td><td>{entry.label} · {entry.uid}</td>
+          <td>{roleLabels[entry.role]}</td><td>{entry.rackScopes.join('、') || '无货架权限'}</td><td>{entry.enabled ? '启用' : '停用'}</td></tr>)}</tbody>
+      </table></div>}
+    </div>
+  </details>;
 }
 
 export function AccessSettings() {
@@ -63,7 +128,7 @@ export function AccessSettings() {
 
   function edit(member: Member | null) {
     setEditTarget(member && directory ? { uid: member.uid, revision: directory.revision } : null);
-    setForm(member ? { uid: member.uid, label: member.label, username: member.username, role: member.role, enabled: member.enabled } : newMember);
+    setForm(member ? { uid: member.uid, label: member.label, username: member.username, role: member.role, enabled: member.enabled, rackScopes: member.rackScopes ?? [] } : newMember);
   }
 
   function startEdit(member: Member) {
@@ -109,6 +174,18 @@ export function AccessSettings() {
     });
   }
 
+  const scopeOptions = directory?.scopeOptions ?? defaultScopeOptions;
+  const scopeLabels = new Map(scopeOptions.map(({ key, label }) => [key, label]));
+  const inactiveScopes = form.rackScopes.filter(key => !scopeLabels.has(key));
+  const scopeLabelsFor = (scopes: string[]) => scopes.map(key => scopeLabels.get(key) ?? `${key}（当前未配置）`).join('、');
+  function scopeCheck({ key, label }: Pick<ScopeOption, 'key' | 'label'>) {
+    return <label className="access-check" key={key}>
+      <input type="checkbox" checked={form.rackScopes.includes(key)} disabled={busy}
+        onChange={e => setForm(current => ({ ...current, rackScopes: e.target.checked ? [...current.rackScopes, key] : current.rackScopes.filter(scope => scope !== key) }))} />
+      {label}
+    </label>;
+  }
+
   return <div className="access-settings">
     <section className="surface">
       <div className="section-top"><h2><ShieldCheck size={18} />权限组成员</h2>
@@ -117,11 +194,12 @@ export function AccessSettings() {
       {error && <p className="access-message login-error" role="alert">{error}</p>}
       {notice && <p className="access-message" role="status">{notice}</p>}
       {directory && <div className="table-scroll"><table>
-        <thead><tr><th>姓名与账号</th><th>CloudBase 用户 UID</th><th>权限组</th><th>账号状态</th><th>人脸登录</th><th>操作</th></tr></thead>
+        <thead><tr><th>姓名与账号</th><th>CloudBase 用户 UID</th><th>权限组</th><th>线体与货架权限</th><th>账号状态</th><th>人脸登录</th><th>操作</th></tr></thead>
         <tbody>{directory.members.map(member => <tr key={member.uid}>
           <td><b>{member.label}</b>{member.username && <div className="access-muted">{member.username}</div>}</td>
           <td><code>{member.uid}</code></td>
           <td>{roleLabels[member.role]}</td>
+          <td>{member.protected || member.role === 'admin' ? '全部货架' : member.rackScopes === null ? '旧版权限 · 待配置' : scopeLabelsFor(member.rackScopes) || '无货架权限'}</td>
           <td>{member.enabled ? '启用' : '停用'}</td>
           <td><span>{faceLabels[member.faceStatus]}</span>{member.enrolledAt && <div className="access-muted">{date(member.enrolledAt)}</div>}</td>
           <td><div className="access-row-actions">
@@ -156,9 +234,21 @@ export function AccessSettings() {
             onChange={e => setForm({ ...form, username: e.target.value })} /></label>
           <label>员工姓名<input required value={form.label} disabled={busy} maxLength={60} onChange={e => setForm({ ...form, label: e.target.value })} /></label>
           <label>权限组<select value={form.role} disabled={busy || editing?.protected} onChange={e => setForm({ ...form, role: e.target.value as Role })}>
-            {groupOptions.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            {!Object.hasOwn(assignableRoles, form.role) && <option value={form.role}>{roleLabels[form.role]}</option>}
+            {groupOptions.filter(([key]) => key !== 'admin' || form.role === 'admin').map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
         </div>
+        {form.role !== 'admin' && <>
+          {directory?.invalidLineConfig && <p className="access-warning" role="alert">线体配置无效。请在业务云函数中核对 APP_LINE_RACKS。</p>}
+          {scopeOptions.some(option => option.kind === 'line') && <fieldset><legend>整条线体</legend>
+            {scopeOptions.filter(option => option.kind === 'line').map(scopeCheck)}
+          </fieldset>}
+          <fieldset><legend>单个货架</legend>
+            {scopeOptions.filter(option => option.kind === 'rack').map(scopeCheck)}
+            {inactiveScopes.map(key => scopeCheck({ key, label: `${key}（当前未配置）` }))}
+          </fieldset>
+          <p className="access-muted">线体与单个货架授权可以叠加。未选范围的账号没有货架业务权限。</p>
+        </>}
         <label className="access-check"><input type="checkbox" checked={form.enabled} disabled={busy || editing?.protected}
           onChange={e => setForm({ ...form, enabled: e.target.checked })} />启用该人员的看板权限</label>
         {editing?.protected && <p className="access-muted">基础管理员的 UID 和权限由云函数配置管理。</p>}
@@ -168,6 +258,7 @@ export function AccessSettings() {
         </div>
       </form>
     </section>
+    <MemberImport onSaved={updated => { setDirectory(updated); edit(null); }} />
     {directory && directory.changes.length > 0 && <section className="surface">
       <div className="section-top"><h2>权限变更记录</h2></div>
       <div className="table-scroll"><table><thead><tr><th>时间</th><th>操作人 UID</th><th>成员 UID</th><th>操作</th></tr></thead>

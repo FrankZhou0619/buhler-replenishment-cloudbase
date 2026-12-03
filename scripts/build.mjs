@@ -18,6 +18,7 @@ await build({ entryPoints: ['functions/faceLoginApi/index.cjs'], outfile: 'dist/
 await writeFile('dist/face-function/package.json', JSON.stringify({ name: 'face-login-api', version, private: true, main: 'index.js', type: 'commonjs' }, null, 2));
 const catalog = JSON.parse(await readFile('private/catalog.json', 'utf8'));
 const frontend = await readFile(`dist/frontend/${asset}.js`, 'utf8');
-for (const item of catalog) if (item.L && frontend.includes(item.L)) throw new Error('Private material data leaked into frontend bundle');
+const pilotCatalog = JSON.parse(await readFile('private/pilot-catalog.json', 'utf8'));
+for (const item of [...catalog, ...pilotCatalog]) if (item.L && frontend.includes(item.L)) throw new Error('Private material data leaked into frontend bundle');
 if (/preview-api|demo-admin|preview-password/.test(frontend)) throw new Error('Test implementation leaked into production bundle');
-console.log('Built frontend, business cloud function and independent face login function; 257 material records remain backend-only.');
+console.log('Built frontend, business cloud function and independent face login function; catalog records remain backend-only.');

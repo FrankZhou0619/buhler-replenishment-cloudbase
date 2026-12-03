@@ -12,11 +12,16 @@ const worker = { uid: 'worker1' };
 const colleague = { uid: 'worker2' };
 const lead = { uid: 'lead1' };
 const config = {
-  APP_ADMIN_UIDS: manager.uid, APP_ALLOWED_UIDS: 'legacy1,worker2', APP_FACE_ENABLED: '1',
+  APP_RACK_M4: '1', APP_RACK_M5: '2', APP_ADMIN_UIDS: manager.uid, APP_ALLOWED_UIDS: 'legacy1,worker2', APP_FACE_ENABLED: '1',
   APP_FACE_NOTICE: 'Synthetic test notice', APP_FACE_NOTICE_VERSION: 'test-1',
   APP_FACE_ORIGIN: 'https://dashboard.example.test'
 };
 const item = { BX: '1/1', L: 'ITEM', M: '测试', N: 'M6', BI: '20' };
+const otherItem = { ...item, BX: '2/1', L: 'OTHER' };
+const fixtureLayout = [
+  { rack: 1, cells: [{ location: item.BX, col: 1, row: 1, span: 2, rowSpan: 1 }] },
+  { rack: 2, cells: [{ location: otherItem.BX, col: 1, row: 1, span: 2, rowSpan: 1 }] }
+];
 const fakePhoto = Buffer.concat([Buffer.from([255,216,255]), Buffer.alloc(180, 4)]).toString('base64');
 const fakeVideo = (i = 0) => Buffer.concat([Buffer.from('0000ftyp'), Buffer.alloc(100, i)]).toString('base64');
 
@@ -25,7 +30,7 @@ function setup() {
   const store = memoryStore();
   const clock = () => new Date(time).toISOString();
   const access = createAccess({ store, config, clock });
-  const api = createService({ store, catalog: [item], layout: [], config, clock });
+  const api = createService({ store, catalog: [item, otherItem], layout: fixtureLayout, config, clock });
   const tickets = [], compares = [];
   let faceResult = { Result: 'Success', Sim: 89, BestFrameBase64: fakePhoto };
   const provider = {
@@ -37,8 +42,8 @@ function setup() {
     issueTicket: async user => { tickets.push(user); return 'signed-session-ticket'; }
   });
   const invoke = (path, body, identity = manager) => api({ path, method: body ? 'POST' : 'GET', body }, identity);
-  const add = async (identity, role, enabled = true, username = identity.uid) => {
-    const response = await invoke('/api/access/member', { uid: identity.uid, username, label: identity.uid, role, enabled, revision: rev });
+  const add = async (identity, role, enabled = true, username = identity.uid, rackScopes = ['M4']) => {
+    const response = await invoke('/api/access/member', { uid: identity.uid, username, label: identity.uid, role, enabled, rackScopes, revision: rev });
     assert.equal(response.status, 200, JSON.stringify(response.data));
     rev = response.data.revision;
     return response;
@@ -57,7 +62,7 @@ function setup() {
     assert.deepEqual(await protocol.finish({ ...start, photo: fakePhoto, video: fakeVideo(value) }), { enrolled: true });
     rev = (await invoke('/api/access')).data.revision;
   };
-  return { access, protocol, store, tickets, compares, invoke, add, changeFace, enroll,
+  return { api, access, protocol, store, tickets, compares, invoke, add, changeFace, enroll,
     setResult: value => { faceResult = value; }, elapse: ms => { time += ms; } };
 }
 
@@ -69,13 +74,126 @@ test('members of the same group retain separate identities and workers can undo 
   const bin = (identity, target, expectedRevision, id) => t.invoke('/api/bin', { location: item.BX, target, expectedRevision, operationId: String(id).padStart(16, '0') }, identity);
   assert.equal((await bin(worker, 'pending', 0, 1)).status, 200);
   assert.equal((await bin(colleague, 'cancel', 1, 2)).status, 403);
-  assert.equal((await t.invoke('/api/requests', { locations: [item.BX], operationId: 'dispatch-worker1' }, worker)).status, 403);
+  assert.equal((await t.invoke('/api/requests', { locations: [item.BX], operationId: 'dispatch-worker2' }, colleague)).status, 403);
   assert.equal((await bin(worker, 'cancel', 1, 3)).status, 200);
   await bin(worker, 'pending', 2, 4);
   assert.equal((await t.invoke('/api/requests', { locations: [item.BX], operationId: 'dispatch-lead001' }, lead)).status, 200);
   await t.add(colleague, 'worker', false);
   assert.equal((await t.invoke('/api/state', undefined, colleague)).status, 403);
   assert.equal((await t.invoke('/api/bootstrap', undefined, { uid: 'legacy1' })).data.actor.role, 'operator');
+});
+
+test('seven-role policy gates dispatch, batch cancellation, refill and administration in the service', async () => {
+  const t = setup();
+  const customerAdmin = { uid: 'customer1' }, resident = { uid: 'resident1' };
+  const os = { uid: 'ossafety1' }, qe = { uid: 'quality1' };
+  for (const [identity, role] of [[worker, 'worker'], [lead, 'lead'], [customerAdmin, 'customer_admin'], [resident, 'resident'], [os, 'os'], [qe, 'qe']]) {
+    await t.add(identity, role);
+  }
+  const report = (identity, expectedRevision, target, operationId) =>
+    t.invoke('/api/bin', { location: item.BX, target, expectedRevision, operationId }, identity);
+  const dispatch = (identity, operationId) => t.invoke('/api/requests', { locations: [item.BX], operationId }, identity);
+  const cancel = (identity, revision, operationId) =>
+    t.invoke('/api/requests/cancel', { targets: [{ location: item.BX, revision }], operationId }, identity);
+  for (const identity of [os, qe]) {
+    assert.equal((await report(identity, 0, 'pending', 'read-only-report')).status, 403);
+    assert.equal((await dispatch(identity, 'read-only-dispatch')).status, 403);
+  }
+  assert.equal((await t.invoke('/api/access', undefined, customerAdmin)).status, 403);
+  assert.equal((await report(worker, 0, 'pending', 'report-as-worker')).status, 200);
+  assert.equal((await report(customerAdmin, 1, 'cancel', 'single-cancel-other')).status, 403);
+  assert.equal((await cancel(worker, 1, 'worker-batch-cancel')).status, 403);
+  assert.equal((await cancel(customerAdmin, 0, 'stale-batch-cancel')).status, 409);
+  const cancelled = await cancel(customerAdmin, 1, 'customer-batch-cancel');
+  assert.equal(cancelled.status, 200);
+  assert.deepEqual(await cancel(customerAdmin, 1, 'customer-batch-cancel'), { status: 200, data: { ...cancelled.data, replay: true } });
+  assert.equal((await report(worker, 2, 'pending', 'report-before-dispatch')).status, 200);
+  assert.equal((await dispatch(resident, 'resident-dispatch-other')).status, 403);
+  const order = await dispatch(worker, 'worker-dispatch-own');
+  assert.equal(order.status, 200);
+  assert.equal((await t.store.get('orders', order.data.id)).items[0].reported_by, worker.uid);
+  assert.equal((await t.invoke('/api/requests/' + order.data.id + '/send', {}, worker)).status, 403);
+  for (const identity of [worker, lead, customerAdmin]) {
+    assert.equal((await report(identity, 4, 'full', 'forbidden-refill')).status, 403);
+  }
+  assert.equal((await report(resident, 4, 'full', 'resident-confirm-refill')).status, 200);
+  assert.equal((await report(resident, 5, 'pending', 'resident-report-own')).status, 200);
+  assert.equal((await dispatch(resident, 'resident-dispatch-own')).status, 200);
+});
+
+test('line grants and physical rack grants can be combined, narrowed or rejected', async () => {
+  const store = memoryStore();
+  const layout = [...fixtureLayout, { rack: 45, cells: [{ location: '45/1' }] }];
+  const catalog = [item, otherItem, { ...item, BX: '45/1' }];
+  const launch = APP_LINE_RACKS => createService({ store, layout, catalog, config: { ...config, APP_LINE_RACKS } });
+  const api = launch('{"一线":[1,2]}');
+  const read = (path, identity = manager, service = api) => service({ method: 'GET', path }, identity);
+  const post = (path, body, identity = manager) => api({ method: 'POST', path, body }, identity);
+  const racks = async (identity, service = api) => (await read('/api/bootstrap', identity, service)).data.layout.map(row => row.rack);
+  const member = { uid: worker.uid, username: worker.uid, label: 'Test worker', role: 'worker', enabled: true };
+  const grant = (rackScopes, revision) => post('/api/access/member', { ...member, rackScopes, revision });
+  const options = (await read('/api/access')).data.scopeOptions;
+  assert.ok(options.some(option => option.key === 'line:一线'));
+  assert.ok(options.some(option => option.key === 'rack:45'));
+  assert.equal((await grant(['line:未知线体'], 0)).status, 400);
+  assert.equal((await grant(['rack:999'], 0)).status, 400);
+  assert.equal((await grant(['line:一线'], 0)).status, 200);
+  assert.deepEqual(await racks(worker), [1, 2]);
+  assert.equal((await post('/api/bin', { location: '45/1', target: 'pending', expectedRevision: 0, operationId: 'outside-line-test-01' }, worker)).status, 403);
+  assert.equal((await grant(['line:一线', 'rack:45'], 1)).status, 200);
+  assert.deepEqual(await racks(worker), [1, 2, 45]);
+  const invalid = launch('{"一线":["1"]}');
+  assert.equal((await read('/api/access', manager, invalid)).data.invalidLineConfig, true);
+  assert.deepEqual(await racks(worker, invalid), [45]);
+  assert.equal((await grant(['rack:45'], 2)).status, 200);
+  assert.deepEqual(await racks(worker), [45]);
+  assert.deepEqual(await racks(manager), [1, 2, 45]);
+});
+
+test('CloudBase directory restricts boards, writes, order visibility, 5S and previously accepted operations to the granted racks', async () => {
+  const t = setup();
+  await t.add(worker, 'worker');
+  await t.add(lead, 'lead', true, lead.uid, ['M4', 'M5']);
+  await t.add(colleague, 'worker', true, colleague.uid, []);
+  const project = async identity => (await t.invoke('/api/bootstrap', undefined, identity)).data.catalog.map(item => item.BX);
+  assert.deepEqual(await project(worker), [item.BX]);
+  assert.deepEqual(await project(lead), [item.BX, otherItem.BX]);
+  assert.deepEqual(await project(colleague), []);
+  const report = location => ({ location, target: 'pending', expectedRevision: 0, operationId: location === item.BX ? 'rack-test-report-a' : 'rack-test-report-b' });
+  assert.equal((await t.invoke('/api/bin', report(otherItem.BX), worker)).status, 403);
+  assert.equal((await t.invoke('/api/bin', report(item.BX), worker)).status, 200);
+  assert.equal((await t.invoke('/api/bin', report(otherItem.BX), lead)).status, 200);
+  const create = locations => ({ locations, operationId: 'rack-test-order-1' });
+  assert.equal((await t.invoke('/api/requests', create([item.BX, otherItem.BX]), worker)).status, 403);
+  assert.equal((await t.invoke('/api/requests', create([item.BX, otherItem.BX]), lead)).status, 200);
+  const restricted = (await t.invoke('/api/state', undefined, worker)).data;
+  assert.deepEqual(restricted.bins.map(bin => bin.location), [item.BX]);
+  assert.equal(restricted.orders.length, 0);
+  assert.ok(restricted.events.every(event => event.location === item.BX));
+  const fiveS = await t.api({ path: '/api/five-s', method: 'GET', body: { rack: 2 } }, worker);
+  assert.equal(fiveS.status, 403);
+  await t.add(worker, 'worker', true, worker.uid, ['M5']);
+  assert.equal((await t.invoke('/api/bin', report(item.BX), worker)).status, 403);
+  assert.deepEqual(await project(worker), [otherItem.BX]);
+});
+
+test('batch authorization previews, rejects duplicates and stale revisions, and commits only validated rows', async () => {
+  const t = setup();
+  await t.add(worker, 'worker');
+  const rows = [{ uid: colleague.uid, username: colleague.uid, label: 'M5 操作员', role: 'worker', enabled: true, rackScopes: ['M5'] }];
+  const preview = input => t.invoke('/api/access/import', { step: 'preview', rows: input });
+  assert.equal((await t.invoke('/api/access/import', { step: 'preview', rows }, worker)).status, 403);
+  assert.equal((await preview([...rows, ...rows])).data.errors[0].row, 3);
+  assert.equal((await preview([{ ...rows[0], role: 'admin' }])).data.errors.length, 1);
+  const plan = (await preview(rows)).data;
+  assert.deepEqual(plan.entries[0].rackScopes, ['M5']);
+  assert.equal((await t.invoke('/api/access')).data.revision, plan.revision);
+  const commit = input => t.invoke('/api/access/import', { step: 'commit', rows: input, revision: plan.revision });
+  assert.equal((await commit([...rows, ...rows])).status, 409);
+  assert.equal((await t.invoke('/api/access')).data.revision, plan.revision);
+  assert.equal((await commit(rows)).status, 200);
+  assert.equal((await commit(rows)).status, 409);
+  assert.deepEqual((await t.invoke('/api/bootstrap', undefined, colleague)).data.catalog.map(item => item.BX), [otherItem.BX]);
 });
 
 test('correcting a UID preserves the member details, revokes the original identity and invalidates its face binding', async () => {
@@ -137,11 +255,11 @@ test('deleting directory and environment members revokes access and permits an e
   assert.equal((await t.invoke('/api/bootstrap', undefined, { uid: 'cloud-face-uid', customUserId: authId })).status, 401);
 
   const added = await t.invoke('/api/access/member/save', {
-    uid: legacy.uid, originalUid: null, username: 'restored_legacy', label: 'Re-added', role: 'refill', enabled: true,
+    uid: legacy.uid, originalUid: null, username: 'restored_legacy', label: 'Re-added', role: 'resident', enabled: true,
     revision: directory.revision
   });
   assert.equal(added.status, 200);
-  assert.equal((await t.invoke('/api/bootstrap', undefined, legacy)).data.actor.role, 'refill');
+  assert.equal((await t.invoke('/api/bootstrap', undefined, legacy)).data.actor.role, 'resident');
   const removedAgain = await t.invoke('/api/access/member/remove', { uid: legacy.uid, revision: added.data.revision });
   assert.equal(removedAgain.status, 200);
   assert.equal((await t.invoke('/api/bootstrap', undefined, legacy)).status, 403);

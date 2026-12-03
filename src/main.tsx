@@ -7,7 +7,6 @@ import type { BoardConfig } from './lib/model';
 import Home from './Home';
 import FaceCapture from './components/face-capture';
 import './styles.css';
-import './arims.css';
 import './layout.css';
 import './access.css';
 import './five-s.css';

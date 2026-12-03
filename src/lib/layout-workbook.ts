@@ -156,10 +156,11 @@ async function openWorkbook(file: File) {
   return { zip, sheets, strings };
 }
 
-export async function readFirstWorksheet(file: File, columns: readonly string[]): Promise<string[][]> {
+export async function readFirstWorksheet(file: File, columns: readonly string[], preferredSheet?: string): Promise<string[][]> {
   const { zip, sheets, strings } = await openWorkbook(file);
-  if (!sheets.length) throw new Error('Excel 中找不到工作表。');
-  const rows = readRows(await readXml(zip, sheets[0].path), strings);
+  const sheet = sheets.find(({ name }) => name === preferredSheet) ?? sheets[0];
+  if (!sheet) throw new Error('Excel 中找不到工作表。');
+  const rows = readRows(await readXml(zip, sheet.path), strings);
   return rows.map(row => columns.map(column => row.values.get(column)?.trim() ?? ''));
 }
 

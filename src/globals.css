@@ -1,0 +1,3 @@
+
+.bin-status { min-height: 10px; flex-shrink: 0; }
+.pending-mark { flex: 0 0 10px; line-height: 10px; }
