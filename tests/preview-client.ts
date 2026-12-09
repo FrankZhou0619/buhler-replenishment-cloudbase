@@ -14,3 +14,6 @@ export async function signInWithFaceTicket(_ticket: string) {
 export async function apiFetch(path: string, options: RequestInit = {}) {
   return fetch('/preview-api', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path, method: options.method || 'GET', body: options.body ? JSON.parse(String(options.body)) : {} }) }).then(async response => { const result = await response.json(); if (result.status === 401) window.dispatchEvent(new Event('cloudbase-session-expired')); return new Response(JSON.stringify(result.data), { status: result.status, headers: { 'Content-Type': 'application/json' } }); });
 }
+
+export const employeeLoginAvailable = () => false;
+export async function employeeSignIn() { throw new Error('本地预览未连接员工登录网关。'); }

@@ -1,7 +1,7 @@
 import { AppError, fail } from './app-error.mjs';
 import { MAX_FACE_BODY } from './face-protocol.mjs';
 
-export function createFaceGateway(initialize, config = {}) {
+export function createFaceGateway(initialize, config = {}, loginEmployee) {
   const siteOrigin = config.APP_FACE_ORIGIN?.trim() || '';
   const route = config.APP_FACE_ROUTE || '/face-login';
   return async function face(event) {
@@ -22,6 +22,11 @@ export function createFaceGateway(initialize, config = {}) {
       let body;
       try { body = JSON.parse(raw); } catch { throw new AppError('请求格式无效。'); }
       fail(!body || typeof body !== 'object' || Array.isArray(body), '请求格式无效。');
+      if (body.action === 'employeeLogin') {
+        fail(!loginEmployee, '请求操作无效。');
+        fail(Buffer.byteLength(raw) > 2048, '请求体过大。', 413);
+        return reply(200, await loginEmployee(body));
+      }
       const protocol = await initialize();
       if (body.action === 'beginLogin' || body.action === 'beginEnrollment') return reply(200, await protocol.begin(body));
       if (body.action === 'finish') return reply(200, await protocol.finish(body));

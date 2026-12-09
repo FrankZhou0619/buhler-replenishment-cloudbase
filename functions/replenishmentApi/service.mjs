@@ -475,6 +475,7 @@ export function createService({ store, catalog, layout, referenceImage, pilotBoa
       else if (method === 'GET' && path === '/api/access') data = await access.overview(actor);
       else if (method === 'POST' && path === '/api/access/member') data = await access.editMember(actor, b, { upsert: true });
       else if (method === 'POST' && path === '/api/access/import') data = await access.importMembers(actor, b);
+      else if (method === 'POST' && path === '/api/access/employee/save') data = await access.saveEmployee(actor, b);
       else if (method === 'POST' && path === '/api/access/member/save') data = await access.editMember(actor, b);
       else if (method === 'POST' && path === '/api/access/member/remove') data = await access.removeMember(actor, b);
       else if (method === 'POST' && path === '/api/access/face') data = await access.editFace(actor, b);

@@ -2,18 +2,22 @@ import cloudbase from '@cloudbase/js-sdk';
 let app: ReturnType<typeof cloudbase.init>;
 let functionName = 'replenishmentApi';
 let faceLoginUrl = '';
+let employeeLoginUrl = '';
+const gatewayUrl = (value: unknown) => {
+  if (typeof value !== 'string' || !value) return '';
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash ? url.href : '';
+  } catch { return ''; }
+};
 export async function initialize() {
   const response = await fetch('./config.json', { cache: 'no-store' });
   if (!response.ok) throw new Error('未找到config.json，请检查静态文件是否上传到网站根目录。');
   const config = await response.json();
   if (!config.envId || !config.publishableKey || config.publishableKey.includes('请填写')) throw new Error('请先在config.json填写环境ID和Publishable Key。Publishable Key是公开访问标识，请勿填写SecretKey或服务端API Key。');
   functionName = config.functionName || 'replenishmentApi';
-  if (typeof config.faceLoginUrl === 'string' && config.faceLoginUrl) {
-    try {
-      const url = new URL(config.faceLoginUrl);
-      if (url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash) faceLoginUrl = url.href;
-    } catch { /* The account/password flow is still available. */ }
-  }
+  faceLoginUrl = gatewayUrl(config.faceLoginUrl);
+  employeeLoginUrl = gatewayUrl(config.employeeLoginUrl);
   app = cloudbase.init({ env: config.envId, region: config.region || 'ap-shanghai', accessKey: config.publishableKey, persistence: 'session', timeout: 65000 });
   const { data, error } = await app.auth().getSession();
   if (error) return false;
@@ -25,20 +29,31 @@ export async function signIn(username: string, password: string) {
 }
 export const faceLoginAvailable = () => Boolean(faceLoginUrl);
 
-export async function faceGateway<T>(body: object, signal: AbortSignal) {
-  if (!faceLoginUrl) throw new Error('人脸核验入口尚未配置。');
-  const response = await fetch(faceLoginUrl, {
+export const employeeLoginAvailable = () => Boolean(employeeLoginUrl);
+export async function employeeSignIn(username: string, password: string) {
+  const { ticket } = await loginGateway<{ ticket: string }>(employeeLoginUrl, { action: 'employeeLogin', username, password });
+  await signInWithTicket(ticket);
+}
+export function faceGateway<T>(body: object, signal: AbortSignal) {
+  return loginGateway<T>(faceLoginUrl, body, signal);
+}
+async function loginGateway<T>(url: string, body: object, signal?: AbortSignal) {
+  if (!url) throw new Error('该登录方式尚未配置。');
+  const timeout = AbortSignal.timeout(50_000);
+  const response = await fetch(url, {
     method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    signal: AbortSignal.any([signal, AbortSignal.timeout(50_000)])
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout
   });
   const result = await response.json().catch(() => null) as (T & { error?: string }) | null;
   if (!response.ok || !result || result.error) throw new Error(result?.error || '人脸核验未完成，请检查核验入口或使用账号密码。');
   return result;
 }
 
-export async function signInWithFaceTicket(ticket: string) {
-  if (typeof ticket !== 'string' || !ticket) throw new Error('核验服务未返回登录凭证。');
+export const signInWithFaceTicket = signInWithTicket;
+
+async function signInWithTicket(ticket: string) {
+  if (typeof ticket !== 'string' || !ticket) throw new Error('登录服务未返回登录凭证。');
   try {
     const auth = app.auth();
     const result = await auth.signInWithCustomTicket(async () => ticket);
@@ -46,7 +61,7 @@ export async function signInWithFaceTicket(ticket: string) {
     const { data, error } = await auth.getSession();
     if (error || !data?.session) throw error || new Error('Missing session');
   } catch {
-    throw new Error('人脸核验已完成，CloudBase 登录会话建立失败。请使用账号密码并联系管理员。');
+    throw new Error('CloudBase 登录会话建立失败，请重新登录。');
   }
 }
 export async function signOut() {

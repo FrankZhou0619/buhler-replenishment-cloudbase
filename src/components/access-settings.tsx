@@ -8,8 +8,8 @@ import FaceCapture from './face-capture';
 type FaceStatus = 'off' | 'ready' | 'bound';
 type ScopeOption = { key: string; label: string; kind: 'line' | 'rack' };
 type MemberForm = { uid: string; username: string; label: string; role: Role; enabled: boolean; rackScopes: string[] };
-type Member = Omit<MemberForm, 'rackScopes'> & { rackScopes: string[] | null; faceStatus: FaceStatus; enrolledAt: string; protected: boolean };
-type Directory = { revision: number; faceConfigured: boolean; scopeOptions?: ScopeOption[]; invalidLineConfig?: boolean; members: Member[]; changes: { actorUid: string; uid: string; previousUid?: string; action: string; at: string }[] };
+type Member = Omit<MemberForm, 'rackScopes'> & { rackScopes: string[] | null; faceStatus: FaceStatus; enrolledAt: string; protected: boolean; employee?: boolean };
+type Directory = { revision: number; faceConfigured: boolean; scopeOptions?: ScopeOption[]; employeeRoles?: Role[]; invalidLineConfig?: boolean; members: Member[]; changes: { actorUid: string; uid: string; previousUid?: string; action: string; at: string }[] };
 type Profile = {
   uid: string; username: string; label: string; status: FaceStatus; enrolledAt: string;
   canEnroll: boolean; faceConfigured: boolean; notice: string; noticeVersion: string; noticeChanged: boolean;
@@ -95,6 +95,8 @@ function MemberImport({ onSaved }: { onSaved(directory: Directory): void }) {
 export function AccessSettings() {
   const [directory, setDirectory] = useState<Directory | null>(null);
   const [form, setForm] = useState<MemberForm>(newMember);
+  const [createMode, setCreateMode] = useState<'employee' | 'cloudbase' | null>(null);
+  const [staffPassword, setStaffPassword] = useState('');
   const [editTarget, setEditTarget] = useState<{ uid: string; revision: number } | null>(null);
   const [removing, setRemoving] = useState<Member | null>(null);
   const [busy, setBusy] = useState(false);
@@ -105,7 +107,11 @@ export function AccessSettings() {
   const usernameField = useRef<HTMLInputElement>(null);
   const removeDialog = useRef<HTMLDialogElement>(null);
   const editing = directory?.members.find(member => member.uid === editTarget?.uid);
-  const uidChanged = editTarget !== null && editTarget.uid !== form.uid.trim();
+  const availableEmployeeRoles = directory?.employeeRoles ?? [];
+  const employeeMode = editing ? Boolean(editing.employee) : (createMode ?? (availableEmployeeRoles.length ? 'employee' : 'cloudbase')) === 'employee';
+  const employeeRole = availableEmployeeRoles.includes(form.role) ? form.role : editing ? undefined : availableEmployeeRoles[0];
+  const selectedRole = employeeMode ? employeeRole : form.role;
+  const uidChanged = !employeeMode && editTarget !== null && editTarget.uid !== form.uid.trim();
 
   async function refresh() {
     const updated = await accessApi<Directory>('/api/access');
@@ -127,6 +133,7 @@ export function AccessSettings() {
   }
 
   function edit(member: Member | null) {
+    setStaffPassword('');
     setEditTarget(member && directory ? { uid: member.uid, revision: directory.revision } : null);
     setForm(member ? { uid: member.uid, label: member.label, username: member.username, role: member.role, enabled: member.enabled, rackScopes: member.rackScopes ?? [] } : newMember);
   }
@@ -136,15 +143,16 @@ export function AccessSettings() {
     setNotice('');
     edit(member);
     editForm.current?.scrollIntoView({ block: 'nearest' });
-    (member.protected ? usernameField : uidField).current?.focus({ preventScroll: true });
+    (member.protected || member.employee ? usernameField : uidField).current?.focus({ preventScroll: true });
   }
 
   async function save(event: FormEvent) {
     event.preventDefault();
     if (busy || !directory) return;
     await run(async () => {
-      const updated = await accessApi<Directory>('/api/access/member/save', {
-        ...form, originalUid: editTarget?.uid ?? null, revision: editTarget?.revision ?? directory.revision
+      const updated = await accessApi<Directory>(employeeMode ? '/api/access/employee/save' : '/api/access/member/save', {
+        ...form, role: selectedRole, ...(employeeMode ? { password: staffPassword } : {}),
+        originalUid: editTarget?.uid ?? null, revision: editTarget?.revision ?? directory.revision
       });
       setDirectory(updated);
       edit(null);
@@ -197,14 +205,14 @@ export function AccessSettings() {
         <thead><tr><th>姓名与账号</th><th>CloudBase 用户 UID</th><th>权限组</th><th>线体与货架权限</th><th>账号状态</th><th>人脸登录</th><th>操作</th></tr></thead>
         <tbody>{directory.members.map(member => <tr key={member.uid}>
           <td><b>{member.label}</b>{member.username && <div className="access-muted">{member.username}</div>}</td>
-          <td><code>{member.uid}</code></td>
+          <td>{member.employee ? '看板员工账号' : <code>{member.uid}</code>}</td>
           <td>{roleLabels[member.role]}</td>
           <td>{member.protected || member.role === 'admin' ? '全部货架' : member.rackScopes === null ? '旧版权限 · 待配置' : scopeLabelsFor(member.rackScopes) || '无货架权限'}</td>
           <td>{member.enabled ? '启用' : '停用'}</td>
           <td><span>{faceLabels[member.faceStatus]}</span>{member.enrolledAt && <div className="access-muted">{date(member.enrolledAt)}</div>}</td>
           <td><div className="access-row-actions">
             <button type="button" className="text-button" disabled={busy} aria-label={`编辑人员 ${member.label}`} onClick={() => startEdit(member)}>编辑人员</button>
-            {directory.faceConfigured && member.enabled && member.username && member.faceStatus === 'off' &&
+            {directory.faceConfigured && !member.employee && member.enabled && member.username && member.faceStatus === 'off' &&
               <button type="button" className="text-button" disabled={busy} onClick={() => changeFace(member, 'allow')}>开放录入</button>}
             {directory.faceConfigured && member.faceStatus === 'bound' &&
               <button type="button" className="text-button" disabled={busy} onClick={() => changeFace(member, 'reset')}>重置并允许重录</button>}
@@ -223,22 +231,28 @@ export function AccessSettings() {
       </table></div>}
     </section>
     <section className="surface">
-      <div className="section-top"><h2><UserPlus size={18} />{editTarget ? `编辑人员${editing ? ' · ' + editing.label : ''}` : '添加已开通的人员'}</h2></div>
+      <div className="section-top"><h2><UserPlus size={18} />{editTarget ? `编辑人员${editing ? ' · ' + editing.label : ''}` : employeeMode ? '新增员工账号' : '添加已开通的人员'}</h2></div>
       <form ref={editForm} className="access-form" onSubmit={save}>
-        <p className="access-muted">先在 CloudBase 用户管理中创建账号，再把完整 UID 和登录用户名填到这里。</p>
+        {!editing && availableEmployeeRoles.length > 0 && <div className="face-actions">
+          <button type="button" className="secondary-button" aria-pressed={employeeMode} onClick={() => { setCreateMode('employee'); setForm(newMember); setStaffPassword(''); }}>新增员工账号</button>
+          <button type="button" className="secondary-button" aria-pressed={!employeeMode} onClick={() => { setCreateMode('cloudbase'); setForm(newMember); setStaffPassword(''); }}>关联已有 CloudBase 账号</button>
+        </div>}
+        <p className="access-muted">{employeeMode ? '员工可用个人账号或工号和密码登录。权限组由服务器关联到 CloudBase UID。' : '先在 CloudBase 开通账号，再填写 UID 和登录用户名。'}</p>
         <div className="access-fields">
-          <label>CloudBase 用户 UID<input ref={uidField} required value={form.uid} readOnly={editing?.protected} disabled={busy} maxLength={128}
+          {!employeeMode && <label>CloudBase 用户 UID<input ref={uidField} required value={form.uid} readOnly={editing?.protected} disabled={busy} maxLength={128}
             autoComplete="off" spellCheck={false}
-            onChange={e => setForm({ ...form, uid: e.target.value })} /></label>
-          <label>登录用户名<input ref={usernameField} required value={form.username} disabled={busy} maxLength={128}
+            onChange={e => setForm({ ...form, uid: e.target.value })} /></label>}
+          <label>{employeeMode ? '个人账号或工号' : '登录用户名'}<input ref={usernameField} required value={form.username} disabled={busy} maxLength={employeeMode ? 64 : 128}
             onChange={e => setForm({ ...form, username: e.target.value })} /></label>
           <label>员工姓名<input required value={form.label} disabled={busy} maxLength={60} onChange={e => setForm({ ...form, label: e.target.value })} /></label>
-          <label>权限组<select value={form.role} disabled={busy || editing?.protected} onChange={e => setForm({ ...form, role: e.target.value as Role })}>
-            {!Object.hasOwn(assignableRoles, form.role) && <option value={form.role}>{roleLabels[form.role]}</option>}
-            {groupOptions.filter(([key]) => key !== 'admin' || form.role === 'admin').map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          {employeeMode && <label>{editing ? '重设密码（可留空）' : '初始密码'}<input type="password" autoComplete="new-password" required={!editing} minLength={10} maxLength={256} value={staffPassword} disabled={busy} onChange={event => setStaffPassword(event.target.value)} /></label>}
+          <label>权限组<select value={selectedRole ?? ''} disabled={busy || editing?.protected} onChange={e => setForm({ ...form, role: e.target.value as Role })}>
+            {employeeMode && !selectedRole && <option value="" disabled>请选择已绑定的权限组</option>}
+            {!employeeMode && !Object.hasOwn(assignableRoles, form.role) && <option value={form.role}>{roleLabels[form.role]}</option>}
+            {groupOptions.filter(([key]) => employeeMode ? availableEmployeeRoles.includes(key) : key !== 'admin' || form.role === 'admin').map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
         </div>
-        {form.role !== 'admin' && <>
+        {selectedRole !== 'admin' && <>
           {directory?.invalidLineConfig && <p className="access-warning" role="alert">线体配置无效。请在业务云函数中核对 APP_LINE_RACKS。</p>}
           {scopeOptions.some(option => option.kind === 'line') && <fieldset><legend>整条线体</legend>
             {scopeOptions.filter(option => option.kind === 'line').map(scopeCheck)}
@@ -253,7 +267,7 @@ export function AccessSettings() {
           onChange={e => setForm({ ...form, enabled: e.target.checked })} />启用该人员的看板权限</label>
         {editing?.protected && <p className="access-muted">基础管理员的 UID 和权限由云函数配置管理。</p>}
         {uidChanged && <p className="access-warning">保存后，权限将关联到新 UID，原 UID 的人脸绑定会清除。请核对新 UID 对应的 CloudBase 账号。</p>}
-        <div className="face-actions"><button className="primary-button" disabled={busy || !directory} type="submit">保存权限</button>
+        <div className="face-actions"><button className="primary-button" disabled={busy || !directory || (employeeMode && !selectedRole)} type="submit">保存权限</button>
           {editTarget && <button type="button" className="secondary-button" disabled={busy} onClick={() => edit(null)}>取消编辑</button>}
         </div>
       </form>

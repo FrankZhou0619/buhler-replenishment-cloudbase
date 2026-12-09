@@ -161,10 +161,10 @@ if args.layout_example:
 (release / '先读我.txt').write_text(
     f'CloudBase 上海部署包 {version}（{release_date}）\n\n'
     '双击打开“操作说明.html”。先更新看板，再按需配置刷脸。电脑无需安装 Node.js。\n\n'
-    '线体和货架授权需要同时更新业务云函数与前端，请按下面顺序更新。\n\n'
+    '员工个人登录需要更新业务云函数、登录函数和前端。请阅读《操作说明.html》的员工个人账号登录章节。\n\n'
     '先将 02-replenishmentApi.zip 上传到现有的 replenishmentApi 函数并点击部署。'
     f'使用 health.json 验证，正常版本号是 cloudbase-{version}。\n\n'
-    '再将 01-frontend.zip 解压后上传静态网站文件，最后覆盖 index.html。保留已配置的 config.json。\n\n'
+    '启用员工登录时接着部署 06-faceLoginApi.zip，再更新 01-frontend.zip。按员工个人账号章节为现有 config.json 添加 employeeLoginUrl。\n\n'
     '用管理员账号打开“人员与权限”，可以编辑 UID 或删除人员。已有配置和集合继续使用。\n\n'
     '启用刷脸时单独部署 06-faceLoginApi.zip，按“配置刷脸登录”填写凭证、HTTP 网关和前端地址。'
     '配置完成后让本人录入并逐一验证。\n',

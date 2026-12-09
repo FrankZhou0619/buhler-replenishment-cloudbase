@@ -2,21 +2,33 @@
 
 本公开仓库的 M4/M5 使用虚构的物料和库位示例，供本地构建和权限测试。现场升级请使用配套的 CloudBase 发布包。
 
-适用 **v1.7.0**，部署到你现有的上海 CloudBase 环境 `buhler-demo`。Windows 上用文件资源管理器解压、用记事本改配置、用浏览器上传即可，无需安装 Node.js。
+适用 **v1.7.1**，部署到你现有的上海 CloudBase 环境 `buhler-demo`。Windows 上用文件资源管理器解压、用记事本改配置、用浏览器上传即可，无需安装 Node.js。
 
-从 v1.4.1、v1.5.0 或 v1.5.1 升级时，先部署业务云函数，再更新静态网页。解压外层 `Buhler_CloudBase_Shanghai_v1.7.0.zip` 后，打开《操作说明.html》。已启用刷脸的环境可继续使用现有核验函数。首次启用刷脸时，按第 2 节配置。
+从 v1.4.1、v1.5.0 或 v1.5.1 升级时，先部署业务云函数，再更新静态网页。解压外层 `Buhler_CloudBase_Shanghai_v1.7.1.zip` 后，打开《操作说明.html》。如需启用员工个人账号，请按下方章节更新登录函数。首次启用刷脸时，按第 2 节配置。
 
 | 包内文件 | 操作 |
 | --- | --- |
 | `02-replenishmentApi.zip` | 整个 ZIP 上传到现有 `replenishmentApi` 云函数 |
 | `01-frontend.zip` | 解压，将网站文件上传到静态网站托管 |
-| `06-faceLoginApi.zip` | 开通刷脸时，将整个 ZIP 上传到 `faceLoginApi` |
+| `06-faceLoginApi.zip` | 开通员工账号或刷脸时，将整个 ZIP 上传到 `faceLoginApi` |
+
+## 员工个人账号登录（v1.7.1）
+
+员工在登录界面选择「员工账号」，填写管理员登记的唯一账号或工号及个人密码。最高管理员在看板的「人员与权限 → 新增员工账号」输入姓名、个人账号和初始密码，选择权限组和货架范围。名单中可编辑、停用、删除或重设密码。员工权限变更和操作记录使用稳定的业务人员 ID。同组账户仍分别验证「撤销本人报缺」规则。当前员工账号使用密码登录，既有 CloudBase 账号和人脸登录继续走原入口。
+
+管理员选的权限组绑定至对应的 CloudBase UID。绑定在服务端校验，检查通过后，员工以个人身份换取 CloudBase 自定义登录票据。首次使用自定义登录时，CloudBase 自动生成关联身份。业务账号无需先在 CloudBase 开通或手填 UID。
+
+1. 先部署 `02-replenishmentApi.zip`。在 `replenishmentApi` 和 `faceLoginApi` 的环境变量同时设置 `APP_EMPLOYEE_GROUP_UIDS`，值为一行 JSON；只填写已有的角色和组 UID，未配置的角色不出现在员工开户表单。例：`{"worker":"替换为操作员组UID","lead":"替换为线长组UID","customer_admin":"替换为布勒管理员组UID","resident":"替换为驻场组UID","os":"替换为5S组UID","qe":"替换为QE组UID","admin":"替换为最高管理员组UID"}`。把整段示例里的占位值都换成真实 UID，组 UID 不能重复。用来录入人员的 CloudBase 管理员继续由 `APP_ADMIN_UIDS` 指定（两个函数都配置）。已配置为组 UID 的普通 CloudBase 账号须改用个人员工账号登录。未配置为组 UID 的既有账号继续原方式登录。
+2. 更新 `06-faceLoginApi.zip`。这个函数同时承载员工登录，即使没有开通刷脸也可使用。CloudBase「身份认证 → 登录方式 → 自定义登录」启用后，在函数环境变量设置 `APP_CUSTOM_LOGIN_JSON` 为同一环境下的单行私钥 JSON。已部署刷脸时可沿用 `APP_FACE_CUSTOM_LOGIN_JSON`。保留现有 `APP_FACE_ORIGIN` 和 `/face-login` 网关路由。首次配置网关请参照第 2.3 节。员工密码网关无需人脸服务的密钥或开关。
+3. 更新 `01-frontend.zip`。在现有网站 `config.json` 中增加 `"employeeLoginUrl": "https://你的网关域名/face-login"`。此处填写真实 HTTPS 网关地址。已启用人脸时保留 `faceLoginUrl`。用现有最高管理员账号登录，开两个测试员工账号，确认两人用各自的账号直接登录并留痕。管理员应单独交付初始密码，可在人员页面重设。
+
+[腾讯云自定义登录](https://docs.cloudbase.net/authentication-v2/method/custom-login)
 
 ## 已部署 v1.6.x 的升级步骤
 
-线体和货架授权需要同时更新业务云函数与前端。先部署 `02-replenishmentApi.zip`，再上传 `01-frontend.zip` 中的静态文件，最后覆盖 `index.html`。刷新后确认左侧显示 **V1.7.0**。继续使用现有 `config.json`、人脸函数和数据库集合。
+线体和货架授权需要同时更新业务云函数与前端。先部署 `02-replenishmentApi.zip`，再上传 `01-frontend.zip` 中的静态文件，最后覆盖 `index.html`。刷新后确认左侧显示 **V1.7.1**。继续使用现有 `config.json`、人脸函数和数据库集合。
 
-v1.7.0 包含库存导入与料盒颜色显示、操作记录组合查询，以及按整条线体或单个货架授权。操作记录可组合筛选日期、客户料号、操作人、库位及操作类型，范围为最近 150 条操作中的可见记录。
+v1.7.1 包含库存导入与料盒颜色显示、操作记录组合查询，以及按整条线体或单个货架授权。操作记录可组合筛选日期、客户料号、操作人、库位及操作类型，范围为最近 150 条操作中的可见记录。
 
 ### 导入库存
 
@@ -40,7 +52,7 @@ Bossard 驻厂和最高管理员在「货架看板」下方打开 **库存导入
 1. 打开 CloudBase 控制台，选择 **上海 → buhler-demo**，确认页面顶部显示该环境。[打开控制台](https://tcb.cloud.tencent.com/dev)
 2. 打开 **云函数 / 托管 → 函数管理 → replenishmentApi → 函数代码 → 上传代码**。选择 `02-replenishmentApi.zip`，点击 **部署**。使用普通云函数、原 Node.js 20.19 运行时和执行方法 `index.main`。如原函数使用兼容的 Node.js 22，可继续使用。依赖已打包。
 3. 在 **函数配置 → 环境变量** 检查 `APP_ADMIN_UIDS`。值填 **身份认证 → 用户管理**中管理员账号的 **用户 ID**，用复制按钮取完整值。例如，若继续使用 `demo_admin`，复制这一行的用户 ID。已有管理员和邮件环境变量应随升级保留。
-4. 点函数页面右上角的 **测试**，将下方事件粘贴到编辑框，再点 **运行测试**。结果应有 `status: 200`、`data.version: cloudbase-1.7.0` 和 `data.authorizationConfigured: true`。
+4. 点函数页面右上角的 **测试**，将下方事件粘贴到编辑框，再点 **运行测试**。结果应有 `status: 200`、`data.version: cloudbase-1.7.1` 和 `data.authorizationConfigured: true`。
 
 ```json
 {"path":"/health","method":"GET"}
@@ -51,9 +63,9 @@ Bossard 驻厂和最高管理员在「货架看板」下方打开 **库存导入
 ### 1.2 上传网站
 
 1. 解压 `01-frontend.zip`。进入 **静态网站托管 → 文件管理**，打开网站根目录。
-2. 先上传 `app-v1.7.0-wuxi.js`、`app-v1.7.0-wuxi.css` 和 `app-v1.7.0-wuxi.js.LEGAL.txt`，最后上传并覆盖 `index.html`。沿用现有 `config.json`。
+2. 先上传 `app-v1.7.1-wuxi.js`、`app-v1.7.1-wuxi.css` 和 `app-v1.7.1-wuxi.js.LEGAL.txt`，最后上传并覆盖 `index.html`。沿用现有 `config.json`。
 3. 根目录没有 `config.json` 时，用记事本打开 `config.example.json`，另存为 `config.json`。将保存类型选为「所有文件」。用控制台复制的 **环境 ID** 和 **环境配置 → API Key → Publishable Key** 替换示例值，再上传这个文件。`faceLoginUrl` 暂填空字符串。
-4. 打开现有看板 HTTPS 地址，用管理员账号密码登录。看到左侧 **V1.7.0**，顶部显示「共享状态已同步」，表示前端与业务接口已接通。若登录请求出现跨域错误，检查 **HTTP 网关 → 跨域设置** 是否包含看板的实际域名。
+4. 打开现有看板 HTTPS 地址，用管理员账号密码登录。看到左侧 **V1.7.1**，顶部显示「共享状态已同步」，表示前端与业务接口已接通。若登录请求出现跨域错误，检查 **HTTP 网关 → 跨域设置** 是否包含看板的实际域名。
 
 ### 1.3 给员工分组
 
