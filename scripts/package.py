@@ -164,7 +164,7 @@ if args.layout_example:
     '员工个人登录需要更新业务云函数、登录函数和前端。请阅读《操作说明.html》的人员录入操作说明。\n\n'
     '先将 02-replenishmentApi.zip 上传到现有的 replenishmentApi 函数并点击部署。'
     f'使用 health.json 验证，正常版本号是 cloudbase-{version}。\n\n'
-    '启用员工登录时接着部署 06-faceLoginApi.zip，再更新 01-frontend.zip。按员工个人账号章节为现有 config.json 添加 employeeLoginUrl。\n\n'
+    '启用员工登录时接着部署 06-faceLoginApi.zip，再更新 01-frontend.zip。按员工个人账号章节确认现有 config.json 的登录网关地址。\n\n'
     '用管理员账号打开“人员与权限”，可以编辑 UID 或删除人员。已有配置和集合继续使用。\n\n'
     '启用刷脸时单独部署 06-faceLoginApi.zip，按“配置刷脸登录”填写凭证、HTTP 网关和前端地址。'
     '配置完成后让本人录入并逐一验证。\n',

@@ -76,7 +76,7 @@ export function createFaceProtocol({ store, access, provider, issueTicket, encry
 
   async function enrollmentGrant(actor, input) {
     fail(!access.faceConfigured, '人脸登录尚未配置。', 503);
-    fail(actor.authMethod !== 'password', '请先使用账号密码登录，再录入人脸。', 403);
+    fail(!['password', 'employee'].includes(actor.authMethod), '请先使用账号密码登录，再录入人脸。', 403);
     fail(input.consent !== true || input.noticeVersion !== access.noticeVersion, '请先阅读并确认本次人脸信息处理说明。');
     const token = id();
     await withSessions(async (data, tx, time) => {
@@ -112,7 +112,7 @@ export function createFaceProtocol({ store, access, provider, issueTicket, encry
       }
       limit(data, digest('login:' + username), time);
       const member = access.loginMember(directory, username);
-      return { mode: 'login', uid: member?.uid || '', authId: member?.face.authId || '', username };
+      return { mode: 'login', uid: member?.uid || '', authId: member?.face.authId || '', ticketId: member ? access.faceTicketId(member) : '', username };
     });
 
     // The response has the same shape for unregistered or disabled accounts.
@@ -149,7 +149,7 @@ export function createFaceProtocol({ store, access, provider, issueTicket, encry
       reference = input.photo;
     } else {
       const member = access.loginMember(directory, challenge.username);
-      fail(!member || member.uid !== challenge.uid || member.face.authId !== challenge.authId, verifyError, 401);
+      fail(!member || member.uid !== challenge.uid || access.faceTicketId(member) !== (challenge.ticketId ?? challenge.authId), verifyError, 401);
       const saved = await store.get('state', access.faceReferenceId(challenge.uid));
       fail(saved?.authId !== challenge.authId || !saved.encrypted, verifyError, 401);
       reference = decrypt(encryptionKey, challenge.uid, saved.encrypted);
@@ -167,8 +167,8 @@ export function createFaceProtocol({ store, access, provider, issueTicket, encry
     }
 
     const member = access.loginMember(await access.read(), challenge.username);
-    fail(!member || member.uid !== challenge.uid || member.face.authId !== challenge.authId, verifyError, 401);
-    return { ticket: await issueTicket(challenge.authId) };
+    fail(!member || member.uid !== challenge.uid || access.faceTicketId(member) !== (challenge.ticketId ?? challenge.authId), verifyError, 401);
+    return { ticket: await issueTicket(access.faceTicketId(member)) };
   }
 
   return { enrollmentGrant, begin, finish };

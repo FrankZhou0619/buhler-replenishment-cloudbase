@@ -24,8 +24,8 @@ export function createRackAccess(config) {
     const aliases = aliasesFor(board);
     return [
       ...lines.map(([name, racks]) => ({ key: `line:${name}`, label: `${name} · ${racks.join('、')} 号货架`, kind: 'line' })),
-      ...Object.keys(pilotAliases).map(key => ({ key, label: aliases[key] ? `${key} · ${aliases[key]} 号货架` : key, kind: 'rack' })),
-      ...board.layout.map(({ rack, label }) => ({ key: `rack:${rack}`, label: label ? `${label} · ${rack} 号货架` : `${rack} 号货架`, kind: 'rack' }))
+      ...Object.keys(pilotAliases).map(key => ({ key, label: aliases[key] ? `${key} · ${aliases[key]} 号货架` : key, kind: 'rack', rackId: aliases[key] })),
+      ...board.layout.map(({ rack, label }) => ({ key: `rack:${rack}`, rackId: rack, label: label ? `${label} · ${rack} 号货架` : `${rack} 号货架`, kind: 'rack' }))
     ];
   }
 

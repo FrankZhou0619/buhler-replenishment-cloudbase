@@ -6,10 +6,10 @@ import type { Actor } from '../lib/bootstrap';
 import FaceCapture from './face-capture';
 
 type FaceStatus = 'off' | 'ready' | 'bound';
-type ScopeOption = { key: string; label: string; kind: 'line' | 'rack' };
+type ScopeOption = { key: string; label: string; kind: 'line' | 'rack'; rackId?: number };
 type MemberForm = { uid: string; username: string; label: string; role: Role; enabled: boolean; rackScopes: string[] };
 type Member = Omit<MemberForm, 'rackScopes'> & { rackScopes: string[] | null; faceStatus: FaceStatus; enrolledAt: string; protected: boolean; employee?: boolean };
-type Directory = { revision: number; faceConfigured: boolean; scopeOptions?: ScopeOption[]; employeeRoles?: Role[]; employeeGroupStatus?: 'ready' | 'missing' | 'invalid'; employeeGroupBindings?: Partial<Record<Role, string>>; invalidLineConfig?: boolean; members: Member[]; changes: { actorUid: string; uid: string; previousUid?: string; action: string; at: string }[] };
+type Directory = { revision: number; faceConfigured: boolean; scopeOptions?: ScopeOption[]; employeeRoles?: Role[]; employeeGroupStatus?: 'ready' | 'missing' | 'invalid'; employeeGroupBindings?: Partial<Record<Role, string>>; adminUids?: string[]; invalidLineConfig?: boolean; members: Member[]; changes: { actorUid: string; uid: string; previousUid?: string; action: string; at: string }[] };
 type Profile = {
   uid: string; username: string; label: string; status: FaceStatus; enrolledAt: string;
   canEnroll: boolean; faceConfigured: boolean; notice: string; noticeVersion: string; noticeChanged: boolean;
@@ -20,6 +20,7 @@ const faceLabels: Record<FaceStatus, string> = { off: '未开通', ready: '待�
 const newMember: MemberForm = { uid: '', username: '', label: '', role: 'worker', enabled: true, rackScopes: [] };
 const date = (value: string) => value ? new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' }) : '—';
 const groupOptions = Object.entries(assignableRoles) as [Role, string][];
+const businessGroupOptions = groupOptions.filter(([role]) => role !== 'admin');
 const failure = (value: unknown) => value instanceof Error ? value.message : '操作未完成，请重试。';
 
 async function accessApi<T>(path: string, body?: object): Promise<T> {
@@ -99,13 +100,13 @@ function EmployeeGroupSettings({ bindings, canSave, busy, onSave }: {
   onSave(bindings: Partial<Record<Role, string>>): void;
 }) {
   const [values, setValues] = useState(bindings);
-  const trimmed = Object.fromEntries(Object.entries(values).map(([role, uid]) => [role, uid.trim()]).filter(([, uid]) => uid));
-  const changed = groupOptions.some(([role]) => (trimmed[role] || '') !== (bindings[role] || ''));
+  const trimmed = Object.fromEntries(businessGroupOptions.map(([role]) => [role, values[role]?.trim() ?? '']).filter(([, uid]) => uid));
+  const changed = businessGroupOptions.some(([role]) => (trimmed[role] || '') !== (bindings[role] || ''));
   return <details className="surface" open={Object.keys(bindings).length === 0 || undefined}>
-    <summary className="access-message access-import-summary">配置七个权限组的 CloudBase UID</summary>
+    <summary className="access-message access-import-summary">配置六个业务权限组的 CloudBase UID</summary>
     <form className="access-form" onSubmit={event => { event.preventDefault(); if (canSave && changed && !busy) onSave(trimmed); }}>
-      <p className="access-muted">每个组只绑定一个 UID。保存后，新增员工时只需选择权限组。可以先配置现有的组。</p>
-      <div className="access-fields">{groupOptions.map(([role, title]) => <label key={role}>{title}
+      <p className="access-muted">每个业务权限组绑定一个 UID。最高管理员自动沿用云函数中的管理员账号。</p>
+      <div className="access-fields">{businessGroupOptions.map(([role, title]) => <label key={role}>{title}
         <input value={values[role] || ''} disabled={!canSave || busy} autoComplete="off" spellCheck={false} maxLength={128}
           onChange={event => setValues(current => ({ ...current, [role]: event.target.value }))} />
       </label>)}</div>
@@ -132,9 +133,10 @@ export function AccessSettings({ actor }: { actor: Actor }) {
   const usernameField = useRef<HTMLInputElement>(null);
   const removeDialog = useRef<HTMLDialogElement>(null);
   const editing = directory?.members.find(member => member.uid === editTarget?.uid);
-  const availableEmployeeRoles = directory?.employeeRoles ?? [];
+  const availableEmployeeRoles = (directory?.employeeRoles ?? []).filter(role => role !== 'admin');
+  const employeeRoleOptions = editing?.employee && editing.role === 'admin' ? [...availableEmployeeRoles, 'admin'] : availableEmployeeRoles;
   const employeeMode = editing ? Boolean(editing.employee) : createMode === 'employee';
-  const employeeRole = availableEmployeeRoles.includes(form.role) ? form.role : editing ? undefined : availableEmployeeRoles[0];
+  const employeeRole = employeeRoleOptions.includes(form.role) ? form.role : editing ? undefined : availableEmployeeRoles[0];
   const selectedRole = employeeMode ? employeeRole : form.role;
   const uidChanged = !employeeMode && editTarget !== null && editTarget.uid !== form.uid.trim();
 
@@ -208,13 +210,20 @@ export function AccessSettings({ actor }: { actor: Actor }) {
   }
 
   const scopeOptions = directory?.scopeOptions ?? defaultScopeOptions;
-  const scopeLabels = new Map(scopeOptions.map(({ key, label }) => [key, label]));
-  const inactiveScopes = form.rackScopes.filter(key => !scopeLabels.has(key));
-  const scopeLabelsFor = (scopes: string[]) => scopes.map(key => scopeLabels.get(key) ?? `${key}（当前未配置）`).join('、');
+  const concreteRacks = new Map(scopeOptions.filter(option => option.rackId && option.key.startsWith('rack:'))
+    .map(option => [option.rackId, option]));
+  const visibleScopes = scopeOptions.filter(option => !concreteRacks.has(option.rackId) || option.key.startsWith('rack:'));
+  const scopeByKey = new Map(scopeOptions.map(option => [option.key, concreteRacks.get(option.rackId) ?? option]));
+  const inactiveScopes = form.rackScopes.filter(key => !scopeByKey.has(key));
+  const scopeLabelsFor = (scopes: string[]) => [...new Set(scopes.map(key => scopeByKey.get(key)?.label ?? `${key}（当前未配置）`))].join('、');
   function scopeCheck({ key, label }: Pick<ScopeOption, 'key' | 'label'>) {
+    const matches = (scope: string) => (scopeByKey.get(scope)?.key ?? scope) === key;
     return <label className="access-check" key={key}>
-      <input type="checkbox" checked={form.rackScopes.includes(key)} disabled={busy}
-        onChange={e => setForm(current => ({ ...current, rackScopes: e.target.checked ? [...current.rackScopes, key] : current.rackScopes.filter(scope => scope !== key) }))} />
+      <input type="checkbox" checked={form.rackScopes.some(matches)} disabled={busy}
+        onChange={e => {
+          const checked = e.target.checked;
+          setForm(current => ({ ...current, rackScopes: [...current.rackScopes.filter(scope => !matches(scope)), ...(checked ? [key] : [])] }));
+        }} />
       {label}
     </label>;
   }
@@ -240,7 +249,18 @@ export function AccessSettings({ actor }: { actor: Actor }) {
       </div>
       {error && <p className="access-message login-error" role="alert">{error}</p>}
       {notice && <p className="access-message" role="status">{notice}</p>}
-      {directory && <div className="table-scroll"><table>
+      {directory?.employeeGroupBindings && <div className="table-scroll"><table>
+        <thead><tr><th>权限组</th><th>CloudBase UID</th><th>绑定状态</th></tr></thead>
+        <tbody>{groupOptions.map(([role, title]) => {
+          const uid = role === 'admin' ? directory.adminUids?.join('、') : directory.employeeGroupBindings?.[role];
+          return <tr key={role}><td><b>{title}</b></td><td>{uid ? <code>{uid}</code> : '—'}</td>
+            <td>{uid ? role === 'admin' ? '系统自动绑定' : '已绑定' : '待配置'}</td></tr>;
+        })}</tbody>
+      </table></div>}
+    </section>
+    {directory && <section className="surface">
+      <div className="section-top"><h2><UserPlus size={18} />人员账号与个人权限</h2></div>
+      <div className="table-scroll"><table>
         <thead><tr><th>姓名与账号</th><th>CloudBase 用户 UID</th><th>权限组</th><th>线体与货架权限</th><th>账号状态</th><th>人脸登录</th><th>操作</th></tr></thead>
         <tbody>{directory.members.map(member => <tr key={member.uid}>
           <td><b>{member.label}</b>{member.username && <div className="access-muted">{member.username}</div>}</td>
@@ -251,7 +271,7 @@ export function AccessSettings({ actor }: { actor: Actor }) {
           <td><span>{faceLabels[member.faceStatus]}</span>{member.enrolledAt && <div className="access-muted">{date(member.enrolledAt)}</div>}</td>
           <td><div className="access-row-actions">
             <button type="button" className="text-button" disabled={busy} aria-label={`编辑人员 ${member.label}`} onClick={() => startEdit(member)}>编辑人员</button>
-            {directory.faceConfigured && !member.employee && member.enabled && member.username && member.faceStatus === 'off' &&
+            {directory.faceConfigured && member.enabled && member.username && member.faceStatus === 'off' &&
               <button type="button" className="text-button" disabled={busy} onClick={() => changeFace(member, 'allow')}>开放录入</button>}
             {directory.faceConfigured && member.faceStatus === 'bound' &&
               <button type="button" className="text-button" disabled={busy} onClick={() => changeFace(member, 'reset')}>重置并允许重录</button>}
@@ -267,8 +287,8 @@ export function AccessSettings({ actor }: { actor: Actor }) {
                 }}>删除人员</button>}
           </div></td>
         </tr>)}</tbody>
-      </table></div>}
-    </section>
+      </table></div>
+    </section>}
     <section className="surface">
       <div className="section-top"><h2><UserPlus size={18} />{editTarget ? `编辑人员${editing ? ' · ' + editing.label : ''}` : employeeMode ? '新增员工账号' : '关联已有 CloudBase 账号'}</h2></div>
       <form ref={editForm} className="access-form" onSubmit={save}>
@@ -279,13 +299,13 @@ export function AccessSettings({ actor }: { actor: Actor }) {
         <p className="access-muted">{employeeMode ? '员工可用个人账号或工号和密码登录。权限组由服务器关联到 CloudBase UID。' : '先在 CloudBase 开通账号，再填写 UID 和登录用户名。'}</p>
         {employeeMode && directory && !availableEmployeeRoles.length && <p className="access-warning" role="status">{
           directory.employeeGroupStatus === 'invalid'
-            ? '原有权限组配置格式无效。请在「配置七个权限组的 CloudBase UID」中重新保存。'
+            ? '原有权限组配置格式无效。请在「配置六个业务权限组的 CloudBase UID」中重新保存。'
             : directory.employeeGroupStatus === 'missing'
-              ? '请先在「配置七个权限组的 CloudBase UID」绑定已有权限组。'
-              : '业务云函数没有返回员工权限组。请检查函数是否已升级到 v1.7.2，并确认权限组配置。'
+              ? '请先在「配置六个业务权限组的 CloudBase UID」绑定已有权限组。'
+              : '业务云函数没有返回员工权限组。请检查函数是否已升级到 v1.7.3，并确认权限组配置。'
         }</p>}
         {employeeMode && !directory && <p className="access-muted">请等待权限组读取完成。若连接异常，恢复连接后点「刷新」。</p>}
-        {employeeMode && availableEmployeeRoles.length > 0 && !employeeLoginAvailable() && <p className="access-warning" role="status">已读取员工权限组。员工登录入口还未配置，请在网站 config.json 填写 employeeLoginUrl。</p>}
+        {employeeMode && availableEmployeeRoles.length > 0 && !employeeLoginAvailable() && <p className="access-warning" role="status">可保存员工账号。员工登录前，需在网站 config.json 中配置登录云函数的 HTTPS 网关地址（employeeLoginUrl 或现有 faceLoginUrl）。</p>}
         <div className="access-fields">
           {!employeeMode && <label>CloudBase 用户 UID<input ref={uidField} required value={form.uid} readOnly={editing?.protected} disabled={busy} maxLength={128}
             autoComplete="off" spellCheck={false}
@@ -297,7 +317,7 @@ export function AccessSettings({ actor }: { actor: Actor }) {
           <label>权限组<select value={selectedRole ?? ''} disabled={busy || editing?.protected} onChange={e => setForm({ ...form, role: e.target.value as Role })}>
             {employeeMode && !selectedRole && <option value="" disabled>请选择已绑定的权限组</option>}
             {!employeeMode && !Object.hasOwn(assignableRoles, form.role) && <option value={form.role}>{roleLabels[form.role]}</option>}
-            {groupOptions.filter(([key]) => employeeMode ? availableEmployeeRoles.includes(key) : key !== 'admin' || form.role === 'admin').map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+            {groupOptions.filter(([key]) => employeeMode ? employeeRoleOptions.includes(key) : key !== 'admin' || form.role === 'admin').map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
         </div>
         {selectedRole !== 'admin' && <>
@@ -306,7 +326,7 @@ export function AccessSettings({ actor }: { actor: Actor }) {
             {scopeOptions.filter(option => option.kind === 'line').map(scopeCheck)}
           </fieldset>}
           <fieldset><legend>单个货架</legend>
-            {scopeOptions.filter(option => option.kind === 'rack').map(scopeCheck)}
+            {visibleScopes.filter(option => option.kind === 'rack').map(scopeCheck)}
             {inactiveScopes.map(key => scopeCheck({ key, label: `${key}（当前未配置）` }))}
           </fieldset>
           <p className="access-muted">线体与单个货架授权可以叠加。未选范围的账号没有货架业务权限。</p>

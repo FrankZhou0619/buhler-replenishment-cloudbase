@@ -25,12 +25,12 @@ const fixtureLayout = [
 const fakePhoto = Buffer.concat([Buffer.from([255,216,255]), Buffer.alloc(180, 4)]).toString('base64');
 const fakeVideo = (i = 0) => Buffer.concat([Buffer.from('0000ftyp'), Buffer.alloc(100, i)]).toString('base64');
 
-function setup() {
+function setup(settings = config) {
   let time = Date.now(), rev = 0;
   const store = memoryStore();
   const clock = () => new Date(time).toISOString();
-  const access = createAccess({ store, config, clock });
-  const api = createService({ store, catalog: [item, otherItem], layout: fixtureLayout, config, clock });
+  const access = createAccess({ store, config: settings, clock });
+  const api = createService({ store, catalog: [item, otherItem], layout: fixtureLayout, config: settings, clock });
   const tickets = [], compares = [];
   let faceResult = { Result: 'Success', Sim: 89, BestFrameBase64: fakePhoto };
   const provider = {
@@ -327,6 +327,41 @@ test('enrollment requires owner authorization and consent, encrypts reference, a
   assert.equal((await t.invoke('/api/bootstrap', undefined, identity)).status, 401);
   assert.equal((await t.invoke('/api/bootstrap', undefined, worker)).data.actor.role, 'lead');
   assert.deepEqual(Object.keys(await t.store.get('state', t.access.faceReferenceId(worker.uid))), ['erasedAt']);
+});
+
+test('face enrollment applies to one employee and respects the current group and rack scope', async () => {
+  const t = setup({ ...config, APP_EMPLOYEE_GROUP_UIDS: '{"worker":"shared-worker"}' });
+  const credentials = { username: 'emp001', password: 'synthetic-staff-password' };
+  const staff = { ...credentials, originalUid: null, label: '张三', role: 'worker', enabled: true, rackScopes: ['M4'], revision: 0 };
+  const created = await t.invoke('/api/access/employee/save', staff);
+  assert.equal(created.status, 200);
+  const member = created.data.members.find(row => row.employee);
+  assert.equal((await t.invoke('/api/access/employee/save', { ...staff, username: 'emp002', label: '李四', rackScopes: ['M5'], revision: 1 })).status, 200);
+
+  const { ticket } = await t.access.employeeLogin(credentials, async id => id);
+  await t.changeFace(member, 'allow');
+  await t.enroll({ uid: 'cloud-staff', customUserId: ticket });
+  const directory = (await t.invoke('/api/access')).data;
+  assert.equal(directory.members.find(row => row.username === 'emp002').faceStatus, 'off');
+  assert.equal(directory.members.find(row => row.uid === member.uid).faceStatus, 'bound');
+
+  const login = async (index) => {
+    const challenge = await t.protocol.begin({ action: 'beginLogin', username: credentials.username });
+    await t.protocol.finish({ ...challenge, video: fakeVideo(index) });
+    return { uid: 'cloud-face', customUserId: t.tickets.at(-1) };
+  };
+  const identity = await login(8);
+  assert.deepEqual((await t.access.authorize(identity)).rackScopes, ['M4']);
+  const changed = await t.invoke('/api/access/employee/save', { ...staff, label: '张三', rackScopes: ['M5'], originalUid: member.uid, password: '', revision: directory.revision });
+  assert.equal(changed.status, 200);
+  assert.equal(changed.data.members.find(row => row.uid === member.uid).faceStatus, 'bound');
+  assert.deepEqual((await t.access.authorize(identity)).rackScopes, ['M5']);
+  assert.equal((await t.invoke('/api/access/employee/groups', { bindings: { worker: 'new-worker' }, revision: changed.data.revision })).status, 200);
+  await assert.rejects(t.access.authorize(identity), { status: 401 });
+  const renewed = await login(9);
+  assert.equal((await t.access.authorize(renewed)).uid, member.uid);
+  await t.changeFace(member, 'disable');
+  await assert.rejects(t.access.authorize(renewed), { status: 401 });
 });
 
 test('an expired request, reset enrollment grant, or unknown user cannot obtain a ticket', async () => {

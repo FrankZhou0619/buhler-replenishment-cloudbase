@@ -9,6 +9,7 @@ const groupKeys = [
 ];
 const legacyScopes = ['M4', 'M5'];
 const directoryId = 'access-directory';
+const newFaceAuthId = () => 'face_' + randomBytes(12).toString('hex');
 const faceReferenceId = uid => 'face-reference-' + createHash('sha256').update(uid).digest('hex');
 const uidText = value => typeof value === 'string' ? value.trim() : '';
 export const normalizeUsername = value => typeof value === 'string' ? value.trim().normalize('NFKC').toLowerCase() : '';
@@ -16,6 +17,9 @@ const freshFace = (allowed = false) => ({
   allowed, enrollmentId: allowed ? randomBytes(12).toString('hex') : '',
   authId: '', enrolledAt: '', consentVersion: '', consentAt: ''
 });
+const faceTicketId = member => member.employee
+  ? 'face_' + createHash('sha256').update(member.face.authId + ':' + member.employee.loginId).digest('base64url')
+  : member.face.authId;
 const getMember = (directory, uid) => directory.members.find(member => member.uid === uid);
 const publicMember = member => ({
   uid: member.uid, username: member.username, label: member.label, role: member.role, enabled: member.enabled,
@@ -39,10 +43,18 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     }
   }
   const configured = rescueAdmins.size > 0;
-  const defaultEmployeeGroups = employeeGroups(config);
-  const getEmployeeGroups = directory => directory.employeeGroupBindings === undefined
-    ? defaultEmployeeGroups : employeeGroups({ APP_EMPLOYEE_GROUP_UIDS: JSON.stringify(directory.employeeGroupBindings) });
-  const enabledEmployee = (member, bindings) => Boolean(member?.enabled && member.employee && bindings.get(member.role) === member.employee.groupUid);
+  const getEmployeeGroups = directory => {
+    const groups = directory.employeeGroupBindings === undefined ? employeeGroups(config)
+      : employeeGroups({ APP_EMPLOYEE_GROUP_UIDS: JSON.stringify(directory.employeeGroupBindings) });
+    for (const [role, uid] of groups.bindings) {
+      if ((role === 'admin') !== rescueAdmins.has(uid)) groups.bindings.delete(role);
+    }
+    return { bindings: groups.bindings, status: groups.status === 'invalid' ? 'invalid' : groups.bindings.size ? 'ready' : 'missing' };
+  };
+  const enabledEmployee = (member, groups) => Boolean(member?.enabled && member.employee &&
+    groups.has(member.role) && groups.get(member.role) === member.employee.groupUid);
+  const activeMember = (directory, member) => member?.enabled &&
+    (!member.employee || enabledEmployee(member, getEmployeeGroups(directory).bindings));
   const faceEnabled = config.APP_FACE_ENABLED === '1';
   const notice = config.APP_FACE_NOTICE?.trim().slice(0, 3500) || '';
   const noticeVersion = config.APP_FACE_NOTICE_VERSION?.trim().slice(0, 60) || '';
@@ -70,8 +82,9 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
   function requireAdmin(directory, actor) {
     const member = effectiveMember(directory, actor.uid);
     fail(!member?.enabled || !permits(effectiveRole(member), 'manage'), '只有管理员可以修改人员与权限。', 403);
-    fail(member.employee && (!enabledEmployee(member, getEmployeeGroups(directory).bindings) || member.employee.loginId !== actor.employeeLoginId), '员工登录已失效，请重新登录。', 401);
-    fail(actor.authMethod === 'face' && member.face.authId !== actor.faceAuthId, '刷脸登录已失效，请使用账号密码重新登录。', 401);
+    fail(member.employee && (!activeMember(directory, member) ||
+      (actor.authMethod !== 'face' && member.employee.loginId !== actor.employeeLoginId)), '员工登录已失效，请重新登录。', 401);
+    fail(actor.authMethod === 'face' && faceTicketId(member) !== actor.faceAuthId, '刷脸登录已失效，请使用账号密码重新登录。', 401);
   }
 
   async function authorize(identity) {
@@ -87,10 +100,10 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     }
     const face = custom.startsWith('face_');
     if (face) {
-      const member = faceConfigured && directory.members.find(row => row.enabled && row.face.allowed &&
-        row.face.authId === custom && row.face.consentVersion === noticeVersion);
+      const member = faceConfigured && directory.members.find(row => row.face.allowed && row.face.authId && faceTicketId(row) === custom &&
+        row.face.consentVersion === noticeVersion && activeMember(directory, row));
       fail(!member, '刷脸登录已失效，请使用账号密码重新登录。', 401);
-      return { uid: member.uid, role: effectiveRole(member), label: member.label, authMethod: 'face', faceAuthId: custom, rackScopes: member.rackScopes ?? null };
+      return { uid: member.uid, role: effectiveRole(member), label: member.label, authMethod: 'face', faceAuthId: custom, rackScopes: member.rackScopes ?? (member.employee ? [] : null) };
     }
     fail([...bindings.values()].includes(String(identity.uid)) && !rescueAdmins.has(String(identity.uid)), '请使用已开通的员工个人账号登录。', 403);
     const member = effectiveMember(directory, String(identity.uid));
@@ -102,8 +115,11 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     const { status: employeeGroupStatus, bindings } = getEmployeeGroups(directory);
     const members = new Map([...legacy].filter(([uid]) => legacyMember(directory, uid)));
     for (const member of directory.members) members.set(member.uid, member);
+    const businessBindings = [...bindings].filter(([role]) => role !== 'admin');
     return {
-      revision: directory.revision, faceConfigured, employeeGroupStatus, employeeRoles: [...bindings.keys()], employeeGroupBindings: Object.fromEntries(bindings), ...await getScopes(target),
+      revision: directory.revision, faceConfigured, employeeGroupStatus,
+      employeeRoles: businessBindings.map(([role]) => role), employeeGroupBindings: Object.fromEntries(businessBindings),
+      adminUids: [...rescueAdmins], ...await getScopes(target),
       members: [...members.values()].map(member => ({
         ...publicMember(member), role: effectiveRole(member), protected: rescueAdmins.has(member.uid)
       })),
@@ -180,13 +196,18 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     const values = input.bindings;
     const { status, bindings } = employeeGroups({ APP_EMPLOYEE_GROUP_UIDS: JSON.stringify(values) });
     fail(!values || status === 'invalid', '请填写有效且相互独立的 CloudBase UID。');
+    fail(bindings.has('admin') || [...bindings.values()].some(uid => rescueAdmins.has(uid)),
+      '最高管理员由 APP_ADMIN_UIDS 自动绑定。业务权限组请使用独立的 UID。');
     return store.transaction(async tx => {
       const directory = await read(tx);
       requireAdmin(directory, actor);
       fail(input.revision !== directory.revision, '人员设置已更新，请刷新后再保存。', 409);
+      // Preserve any previously authorized administrator staff account. New administrator grants are managed in CloudBase.
+      const previousAdminUid = getEmployeeGroups(directory).bindings.get('admin');
       directory.employeeGroupBindings = Object.fromEntries(bindings);
+      if (previousAdminUid) directory.employeeGroupBindings.admin = previousAdminUid;
       for (const member of directory.members) {
-        if (!member.employee) continue;
+        if (!member.employee || member.role === 'admin') continue;
         const groupUid = bindings.get(member.role) ?? null;
         if (groupUid === member.employee.groupUid) continue;
         member.employee.groupUid = groupUid;
@@ -212,9 +233,10 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
       const directory = await read(tx);
       requireAdmin(directory, actor);
       fail(input.revision !== directory.revision, '人员设置已更新，请刷新后再保存。', 409);
+      const current = input.originalUid === null ? null : getMember(directory, input.originalUid);
+      fail(input.role === 'admin' && current?.role !== 'admin', '最高管理员由 APP_ADMIN_UIDS 授权。', 403);
       const groupUid = getEmployeeGroups(directory).bindings.get(input.role);
       fail(!groupUid, '请先绑定该员工的权限组。');
-      const current = input.originalUid === null ? null : getMember(directory, input.originalUid);
       fail(input.originalUid !== null && !current?.employee, '员工账号不存在。', 404);
       fail(!current && !password, '请设置员工初始密码。');
       fail(directory.members.some(row => row.uid !== current?.uid && normalizeUsername(row.username) === username), '账号已被占用。', 409);
@@ -224,8 +246,10 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
       fail(!Array.isArray(scopes) || new Set(scopes).size !== scopes.length || scopes.some(scope => !allowedScopes.has(scope)), '请选择有效的线体或货架权限。');
       const uid = current?.uid ?? nextUid;
       const member = { uid, username, label, role: input.role, enabled: input.enabled, rackScopes: scopes,
-        face: freshFace(), employee: { groupUid, password: password ?? current.employee.password,
-          loginId: !current || password || !input.enabled || current.employee.groupUid !== groupUid ? loginId : current.employee.loginId } };
+        face: input.enabled ? current?.face ?? freshFace() : freshFace(),
+        employee: { groupUid, password: password ?? current.employee.password,
+          loginId: !current || password || !input.enabled || current.role !== input.role || current.employee.groupUid !== groupUid ? loginId : current.employee.loginId } };
+      if (!input.enabled && current?.face.authId) await tx.set('state', faceReferenceId(uid), { erasedAt: clock() });
       directory.members = current ? directory.members.map(row => row.uid === uid ? member : row) : [...directory.members, member];
       recordChange(directory, actor.uid, uid, current ? '更新员工账号' : '新增员工账号');
       await tx.set('state', directoryId, directory);
@@ -325,7 +349,7 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
         fail(input.revision !== directory.revision, '人员设置已更新，请刷新后再保存。', 409);
       }
       const member = getMember(directory, uid);
-      fail(!member?.enabled || member.employee, '请先保存并启用该人员的账号与权限组。', 404);
+      fail(!member?.enabled || (action !== 'disable' && !activeMember(directory, member)), '请先保存并启用该人员的账号与权限组。', 404);
       fail(action === 'allow' && member.face.authId, '该账号已绑定人脸。', 409);
       if (action !== 'allow') await tx.set('state', faceReferenceId(uid), { erasedAt: clock() });
       member.face = freshFace(action !== 'disable');
@@ -336,20 +360,21 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
   }
 
   async function ownFace(actor) {
-    const member = getMember(await read(), actor.uid);
+    const directory = await read();
+    const member = getMember(directory, actor.uid);
     return {
       faceConfigured, status: member ? publicMember(member).faceStatus : 'off',
       username: member?.username || '', label: actor.label, uid: actor.uid,
       enrolledAt: member?.face.enrolledAt || '',
       noticeChanged: Boolean(member?.face.authId && member.face.consentVersion !== noticeVersion),
-      canEnroll: faceConfigured && actor.authMethod === 'password' && Boolean(member?.enabled && member.face.allowed && !member.face.authId),
+      canEnroll: faceConfigured && actor.authMethod !== 'face' && Boolean(activeMember(directory, member) && member.face.allowed && !member.face.authId),
       notice, noticeVersion
     };
   }
 
   function enrollmentMember(directory, uid) {
     const member = getMember(directory, uid);
-    fail(!faceConfigured || !member?.enabled || !member.face.allowed || member.face.authId, '当前账号的录入授权已失效。', 403);
+    fail(!faceConfigured || !activeMember(directory, member) || !member.face.allowed || member.face.authId, '当前账号的录入授权已失效。', 403);
     return member;
   }
 
@@ -359,7 +384,7 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
       const member = enrollmentMember(directory, challenge.uid);
       fail(member.face.enrollmentId !== challenge.enrollmentId || noticeVersion !== challenge.noticeVersion, '录入授权已更新，请重新录入。', 409);
       member.face = {
-        allowed: true, enrollmentId: '', authId: 'face_' + randomBytes(12).toString('hex'), enrolledAt: clock(),
+        allowed: true, enrollmentId: '', authId: newFaceAuthId(), enrolledAt: clock(),
         consentVersion: noticeVersion, consentAt: challenge.consentAt
       };
       await tx.set('state', faceReferenceId(member.uid), { authId: member.face.authId, encrypted });
@@ -370,13 +395,14 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
   }
 
   function loginMember(directory, username) {
-    return directory.members.find(member => member.enabled && member.face.allowed && member.face.authId &&
-      member.face.consentVersion === noticeVersion && normalizeUsername(member.username) === normalizeUsername(username));
+    return directory.members.find(member => member.face.allowed && member.face.authId &&
+      member.face.consentVersion === noticeVersion && normalizeUsername(member.username) === normalizeUsername(username) &&
+      activeMember(directory, member));
   }
 
   return {
     saveEmployee, saveEmployeeGroups, employeeLogin,
     configured, faceConfigured, notice, noticeVersion, read, authorize, overview, editMember, importMembers, removeMember, editFace, ownFace,
-    enrollmentMember, saveReference, loginMember, faceReferenceId
+    enrollmentMember, saveReference, loginMember, faceReferenceId, faceTicketId
   };
 }

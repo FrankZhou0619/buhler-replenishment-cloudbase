@@ -17,7 +17,7 @@ export async function initialize() {
   if (!config.envId || !config.publishableKey || config.publishableKey.includes('请填写')) throw new Error('请先在config.json填写环境ID和Publishable Key。Publishable Key是公开访问标识，请勿填写SecretKey或服务端API Key。');
   functionName = config.functionName || 'replenishmentApi';
   faceLoginUrl = gatewayUrl(config.faceLoginUrl);
-  employeeLoginUrl = gatewayUrl(config.employeeLoginUrl);
+  employeeLoginUrl = gatewayUrl(config.employeeLoginUrl) || faceLoginUrl;
   app = cloudbase.init({ env: config.envId, region: config.region || 'ap-shanghai', accessKey: config.publishableKey, persistence: 'session', timeout: 65000 });
   const { data, error } = await app.auth().getSession();
   if (error) return false;
