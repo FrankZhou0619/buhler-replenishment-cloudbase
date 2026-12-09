@@ -9,13 +9,20 @@ export const validEmployeePassword = value => typeof value === 'string' && value
 export const newEmployeeLoginId = () => 'employee_' + randomBytes(16).toString('base64url');
 
 export function employeeGroups(config) {
+  const raw = config.APP_EMPLOYEE_GROUP_UIDS?.trim();
+  if (!raw) return { status: 'missing', bindings: new Map() };
   try {
-    const values = JSON.parse(config.APP_EMPLOYEE_GROUP_UIDS || '{}');
+    const values = JSON.parse(raw);
+    if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('Expected a role mapping');
     const entries = Object.entries(values);
     if (entries.some(([role, uid]) => !Object.hasOwn(assignableRoles, role) ||
-      typeof uid !== 'string' || !/^[\w.-]{4,128}$/.test(uid)) || new Set(entries.map(([, uid]) => uid)).size !== entries.length) return new Map();
-    return new Map(entries);
-  } catch { return new Map(); }
+      typeof uid !== 'string' || !/^[\w.-]{4,128}$/.test(uid)) || new Set(entries.map(([, uid]) => uid)).size !== entries.length) {
+      throw new Error('Invalid role or UID');
+    }
+    return { status: entries.length ? 'ready' : 'missing', bindings: new Map(entries) };
+  } catch {
+    return { status: 'invalid', bindings: new Map() };
+  }
 }
 
 export async function hashEmployeePassword(password) {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Camera, RefreshCw, ShieldCheck, UserPlus } from 'lucide-react';
-import { apiFetch, faceGateway, faceLoginAvailable } from '@cloud-client';
+import { apiFetch, faceGateway, faceLoginAvailable, employeeLoginAvailable } from '@cloud-client';
 import { assignableRoles, roleLabels, type Role } from '../../shared/access.mjs';
 import type { Actor } from '../lib/bootstrap';
 import FaceCapture from './face-capture';
@@ -9,7 +9,7 @@ type FaceStatus = 'off' | 'ready' | 'bound';
 type ScopeOption = { key: string; label: string; kind: 'line' | 'rack' };
 type MemberForm = { uid: string; username: string; label: string; role: Role; enabled: boolean; rackScopes: string[] };
 type Member = Omit<MemberForm, 'rackScopes'> & { rackScopes: string[] | null; faceStatus: FaceStatus; enrolledAt: string; protected: boolean; employee?: boolean };
-type Directory = { revision: number; faceConfigured: boolean; scopeOptions?: ScopeOption[]; employeeRoles?: Role[]; invalidLineConfig?: boolean; members: Member[]; changes: { actorUid: string; uid: string; previousUid?: string; action: string; at: string }[] };
+type Directory = { revision: number; faceConfigured: boolean; scopeOptions?: ScopeOption[]; employeeRoles?: Role[]; employeeGroupStatus?: 'ready' | 'missing' | 'invalid'; employeeGroupBindings?: Partial<Record<Role, string>>; invalidLineConfig?: boolean; members: Member[]; changes: { actorUid: string; uid: string; previousUid?: string; action: string; at: string }[] };
 type Profile = {
   uid: string; username: string; label: string; status: FaceStatus; enrolledAt: string;
   canEnroll: boolean; faceConfigured: boolean; notice: string; noticeVersion: string; noticeChanged: boolean;
@@ -92,10 +92,35 @@ function MemberImport({ onSaved }: { onSaved(directory: Directory): void }) {
   </details>;
 }
 
-export function AccessSettings() {
+function EmployeeGroupSettings({ bindings, canSave, busy, onSave }: {
+  bindings: Partial<Record<Role, string>>;
+  canSave: boolean;
+  busy: boolean;
+  onSave(bindings: Partial<Record<Role, string>>): void;
+}) {
+  const [values, setValues] = useState(bindings);
+  const trimmed = Object.fromEntries(Object.entries(values).map(([role, uid]) => [role, uid.trim()]).filter(([, uid]) => uid));
+  const changed = groupOptions.some(([role]) => (trimmed[role] || '') !== (bindings[role] || ''));
+  return <details className="surface" open={Object.keys(bindings).length === 0 || undefined}>
+    <summary className="access-message access-import-summary">配置七个权限组的 CloudBase UID</summary>
+    <form className="access-form" onSubmit={event => { event.preventDefault(); if (canSave && changed && !busy) onSave(trimmed); }}>
+      <p className="access-muted">每个组只绑定一个 UID。保存后，新增员工时只需选择权限组。可以先配置现有的组。</p>
+      <div className="access-fields">{groupOptions.map(([role, title]) => <label key={role}>{title}
+        <input value={values[role] || ''} disabled={!canSave || busy} autoComplete="off" spellCheck={false} maxLength={128}
+          onChange={event => setValues(current => ({ ...current, [role]: event.target.value }))} />
+      </label>)}</div>
+      {canSave ? <>
+        <p className="access-muted">修改或清除已绑定的 UID 会让该组员工重新登录。清除后，该组暂停员工登录。</p>
+        <div className="face-actions"><button type="submit" className="primary-button" disabled={busy || !changed}>保存权限组绑定</button></div>
+      </> : <p className="access-muted">使用基础 CloudBase 管理员账号登录后即可修改绑定。</p>}
+    </form>
+  </details>;
+}
+
+export function AccessSettings({ actor }: { actor: Actor }) {
   const [directory, setDirectory] = useState<Directory | null>(null);
   const [form, setForm] = useState<MemberForm>(newMember);
-  const [createMode, setCreateMode] = useState<'employee' | 'cloudbase' | null>(null);
+  const [createMode, setCreateMode] = useState<'employee' | 'cloudbase'>('employee');
   const [staffPassword, setStaffPassword] = useState('');
   const [editTarget, setEditTarget] = useState<{ uid: string; revision: number } | null>(null);
   const [removing, setRemoving] = useState<Member | null>(null);
@@ -108,7 +133,7 @@ export function AccessSettings() {
   const removeDialog = useRef<HTMLDialogElement>(null);
   const editing = directory?.members.find(member => member.uid === editTarget?.uid);
   const availableEmployeeRoles = directory?.employeeRoles ?? [];
-  const employeeMode = editing ? Boolean(editing.employee) : (createMode ?? (availableEmployeeRoles.length ? 'employee' : 'cloudbase')) === 'employee';
+  const employeeMode = editing ? Boolean(editing.employee) : createMode === 'employee';
   const employeeRole = availableEmployeeRoles.includes(form.role) ? form.role : editing ? undefined : availableEmployeeRoles[0];
   const selectedRole = employeeMode ? employeeRole : form.role;
   const uidChanged = !employeeMode && editTarget !== null && editTarget.uid !== form.uid.trim();
@@ -194,7 +219,21 @@ export function AccessSettings() {
     </label>;
   }
 
+  function saveGroupBindings(bindings: Partial<Record<Role, string>>) {
+    if (!directory) return;
+    void run(async () => {
+      const updated = await accessApi<Directory>('/api/access/employee/groups', { bindings, revision: directory.revision });
+      setDirectory(updated);
+      edit(null);
+      setCreateMode('employee');
+      setNotice('权限组 UID 已保存，现在可以新增员工账号。');
+    });
+  }
+
   return <div className="access-settings">
+    {directory?.employeeGroupBindings && <EmployeeGroupSettings key={JSON.stringify(directory.employeeGroupBindings)}
+      bindings={directory.employeeGroupBindings} canSave={actor.authMethod === 'password' && directory.members.some(member => member.uid === actor.uid && member.protected)}
+      busy={busy} onSave={saveGroupBindings} />}
     <section className="surface">
       <div className="section-top"><h2><ShieldCheck size={18} />权限组成员</h2>
         <button type="button" className="secondary-button" disabled={busy} onClick={() => run(refresh)}><RefreshCw size={14} />刷新</button>
@@ -231,13 +270,22 @@ export function AccessSettings() {
       </table></div>}
     </section>
     <section className="surface">
-      <div className="section-top"><h2><UserPlus size={18} />{editTarget ? `编辑人员${editing ? ' · ' + editing.label : ''}` : employeeMode ? '新增员工账号' : '添加已开通的人员'}</h2></div>
+      <div className="section-top"><h2><UserPlus size={18} />{editTarget ? `编辑人员${editing ? ' · ' + editing.label : ''}` : employeeMode ? '新增员工账号' : '关联已有 CloudBase 账号'}</h2></div>
       <form ref={editForm} className="access-form" onSubmit={save}>
-        {!editing && availableEmployeeRoles.length > 0 && <div className="face-actions">
-          <button type="button" className="secondary-button" aria-pressed={employeeMode} onClick={() => { setCreateMode('employee'); setForm(newMember); setStaffPassword(''); }}>新增员工账号</button>
-          <button type="button" className="secondary-button" aria-pressed={!employeeMode} onClick={() => { setCreateMode('cloudbase'); setForm(newMember); setStaffPassword(''); }}>关联已有 CloudBase 账号</button>
+        {!editing && <div className="face-actions">
+          <button type="button" className="secondary-button" aria-pressed={employeeMode} disabled={busy} onClick={() => { setCreateMode('employee'); setForm(newMember); setStaffPassword(''); }}>新增员工账号</button>
+          <button type="button" className="secondary-button" aria-pressed={!employeeMode} disabled={busy} onClick={() => { setCreateMode('cloudbase'); setForm(newMember); setStaffPassword(''); }}>关联已有 CloudBase 账号</button>
         </div>}
         <p className="access-muted">{employeeMode ? '员工可用个人账号或工号和密码登录。权限组由服务器关联到 CloudBase UID。' : '先在 CloudBase 开通账号，再填写 UID 和登录用户名。'}</p>
+        {employeeMode && directory && !availableEmployeeRoles.length && <p className="access-warning" role="status">{
+          directory.employeeGroupStatus === 'invalid'
+            ? '原有权限组配置格式无效。请在「配置七个权限组的 CloudBase UID」中重新保存。'
+            : directory.employeeGroupStatus === 'missing'
+              ? '请先在「配置七个权限组的 CloudBase UID」绑定已有权限组。'
+              : '业务云函数没有返回员工权限组。请检查函数是否已升级到 v1.7.2，并确认权限组配置。'
+        }</p>}
+        {employeeMode && !directory && <p className="access-muted">请等待权限组读取完成。若连接异常，恢复连接后点「刷新」。</p>}
+        {employeeMode && availableEmployeeRoles.length > 0 && !employeeLoginAvailable() && <p className="access-warning" role="status">已读取员工权限组。员工登录入口还未配置，请在网站 config.json 填写 employeeLoginUrl。</p>}
         <div className="access-fields">
           {!employeeMode && <label>CloudBase 用户 UID<input ref={uidField} required value={form.uid} readOnly={editing?.protected} disabled={busy} maxLength={128}
             autoComplete="off" spellCheck={false}
@@ -272,7 +320,7 @@ export function AccessSettings() {
         </div>
       </form>
     </section>
-    <MemberImport onSaved={updated => { setDirectory(updated); edit(null); }} />
+    {createMode === 'cloudbase' && <MemberImport onSaved={updated => { setDirectory(updated); edit(null); }} />}
     {directory && directory.changes.length > 0 && <section className="surface">
       <div className="section-top"><h2>权限变更记录</h2></div>
       <div className="table-scroll"><table><thead><tr><th>时间</th><th>操作人 UID</th><th>成员 UID</th><th>操作</th></tr></thead>

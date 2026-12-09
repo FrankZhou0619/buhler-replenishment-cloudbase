@@ -2,9 +2,9 @@
 
 本公开仓库的 M4/M5 使用虚构的物料和库位示例，供本地构建和权限测试。现场升级请使用配套的 CloudBase 发布包。
 
-适用 **v1.7.1**，部署到你现有的上海 CloudBase 环境 `buhler-demo`。Windows 上用文件资源管理器解压、用记事本改配置、用浏览器上传即可，无需安装 Node.js。
+适用 **v1.7.2**，部署到你现有的上海 CloudBase 环境 `buhler-demo`。Windows 上用文件资源管理器解压、用记事本改配置、用浏览器上传即可，无需安装 Node.js。
 
-从 v1.4.1、v1.5.0 或 v1.5.1 升级时，先部署业务云函数，再更新静态网页。解压外层 `Buhler_CloudBase_Shanghai_v1.7.1.zip` 后，打开《操作说明.html》。如需启用员工个人账号，请按下方章节更新登录函数。首次启用刷脸时，按第 2 节配置。
+从 v1.4.1、v1.5.0 或 v1.5.1 升级时，先部署业务云函数，再更新静态网页。解压外层 `Buhler_CloudBase_Shanghai_v1.7.2.zip` 后，打开《操作说明.html》。如需启用员工个人账号，请按下方章节更新登录函数。首次启用刷脸时，按第 2 节配置。
 
 | 包内文件 | 操作 |
 | --- | --- |
@@ -12,23 +12,45 @@
 | `01-frontend.zip` | 解压，将网站文件上传到静态网站托管 |
 | `06-faceLoginApi.zip` | 开通员工账号或刷脸时，将整个 ZIP 上传到 `faceLoginApi` |
 
-## 员工个人账号登录（v1.7.1）
+## 人员录入操作说明（v1.7.2）
 
-员工在登录界面选择「员工账号」，填写管理员登记的唯一账号或工号及个人密码。最高管理员在看板的「人员与权限 → 新增员工账号」输入姓名、个人账号和初始密码，选择权限组和货架范围。名单中可编辑、停用、删除或重设密码。员工权限变更和操作记录使用稳定的业务人员 ID。同组账户仍分别验证「撤销本人报缺」规则。当前员工账号使用密码登录，既有 CloudBase 账号和人脸登录继续走原入口。
+员工在登录界面选择「员工账号」，输入个人账号或工号及密码。基础 CloudBase 管理员在看板一次性配置七个权限组的 UID，之后新增员工只选权限组和货架。系统用权限组判断能做哪些操作，用货架或线体判断在哪操作，用独立的人员 ID 记录实际操作者。同组成员的报缺记录仍属于各自本人。
 
-管理员选的权限组绑定至对应的 CloudBase UID。绑定在服务端校验，检查通过后，员工以个人身份换取 CloudBase 自定义登录票据。首次使用自定义登录时，CloudBase 自动生成关联身份。业务账号无需先在 CloudBase 开通或手填 UID。
+### 第一步：更新并启用登录
 
-1. 先部署 `02-replenishmentApi.zip`。在 `replenishmentApi` 和 `faceLoginApi` 的环境变量同时设置 `APP_EMPLOYEE_GROUP_UIDS`，值为一行 JSON；只填写已有的角色和组 UID，未配置的角色不出现在员工开户表单。例：`{"worker":"替换为操作员组UID","lead":"替换为线长组UID","customer_admin":"替换为布勒管理员组UID","resident":"替换为驻场组UID","os":"替换为5S组UID","qe":"替换为QE组UID","admin":"替换为最高管理员组UID"}`。把整段示例里的占位值都换成真实 UID，组 UID 不能重复。用来录入人员的 CloudBase 管理员继续由 `APP_ADMIN_UIDS` 指定（两个函数都配置）。已配置为组 UID 的普通 CloudBase 账号须改用个人员工账号登录。未配置为组 UID 的既有账号继续原方式登录。
-2. 更新 `06-faceLoginApi.zip`。这个函数同时承载员工登录，即使没有开通刷脸也可使用。CloudBase「身份认证 → 登录方式 → 自定义登录」启用后，在函数环境变量设置 `APP_CUSTOM_LOGIN_JSON` 为同一环境下的单行私钥 JSON。已部署刷脸时可沿用 `APP_FACE_CUSTOM_LOGIN_JSON`。保留现有 `APP_FACE_ORIGIN` 和 `/face-login` 网关路由。首次配置网关请参照第 2.3 节。员工密码网关无需人脸服务的密钥或开关。
-3. 更新 `01-frontend.zip`。在现有网站 `config.json` 中增加 `"employeeLoginUrl": "https://你的网关域名/face-login"`。此处填写真实 HTTPS 网关地址。已启用人脸时保留 `faceLoginUrl`。用现有最高管理员账号登录，开两个测试员工账号，确认两人用各自的账号直接登录并留痕。管理员应单独交付初始密码，可在人员页面重设。
+1. 在同一个 CloudBase 环境更新 `02-replenishmentApi.zip` 和 `06-faceLoginApi.zip`，再上传 `01-frontend.zip` 的网页文件。保留原 `config.json` 中的环境 ID、地区、函数名和 Publishable Key。
+2. 在 CloudBase 控制台「身份认证 → 登录方式 → 自定义登录」启用自定义登录。在 `faceLoginApi` 环境变量填同环境的单行私钥 JSON，变量名为 `APP_CUSTOM_LOGIN_JSON`。已有刷脸部署的环境可沿用 `APP_FACE_CUSTOM_LOGIN_JSON`。在 `faceLoginApi` 保持 `APP_FACE_ORIGIN` 为看板的 HTTPS 源，并保留 `/face-login` 的 HTTP 网关路由。首次配置参见 2.3 节。员工登录可独立于人脸功能运行。[腾讯云自定义登录](https://docs.cloudbase.net/authentication-v3/method/custom-login)
+3. 在静态网站根目录的现有 `config.json` 加 `"employeeLoginUrl": "https://你的网关域名/face-login"`，替换为实际网关地址并上传。已有刷脸入口时保留 `faceLoginUrl`。两个函数都应保留当前基础管理员的 `APP_ADMIN_UIDS`。
 
-[腾讯云自定义登录](https://docs.cloudbase.net/authentication-v2/method/custom-login)
+### 第二步：每个权限组录一次 UID
+
+1. 在 CloudBase「身份认证 → 用户管理」复制各组代表账号的 **用户 ID**。同一个 UID 只填到一个组。人员个人账号此时无需在 CloudBase 开通。
+2. 在看板登录界面选「CloudBase 账号」，用已列入 `APP_ADMIN_UIDS` 的基础管理员账号登录。进入「人员与权限」，展开「配置七个权限组的 CloudBase UID」。依次填写各组的 UID，保存权限组绑定。
+3. 可只保存目前有 UID 的组，员工表单会列出这些组。其他组补齐后，再进入同一处填写。已在 v1.7.1 用环境变量 `APP_EMPLOYEE_GROUP_UIDS` 配置过的组会带入，保存后两个函数都读取看板配置。使用组 UID 直接登录的普通账号应改用员工个人入口，基础管理员保留原登录方式。
+4. 更换已绑定的组 UID 后，该组员工用原个人账号和密码重新登录即可。清空某组 UID 会暂停该组员工登录。
+
+### 第三步：在看板录入实际人员
+
+1. 在「人员与权限」选「新增员工账号」。填写个人账号或工号（例如 `BL001`）、显示姓名（例如张三）、初始密码（至少 10 个字符）。账号必须唯一，姓名可重复。
+2. 选择已绑定的权限组（例如「布勒操作员」），勾选线体或货架（例如 M4），保持账号启用，再点「保存权限」。普通员工范围留空时没有货架操作权限。
+3. 员工从登录页选「员工账号」，用 `BL001` 和初始密码登录。检查右上角显示张三、能看到 M4，并确认操作记录里的操作人是张三。再用同组的另一名员工验证：布勒操作员只能撤销本人未下发的报缺。
+4. 要调整权限、停用或重设密码，在成员名单点「编辑人员」。重设密码和停用会使旧登录失效。「关联已有 CloudBase 账号」用于维护原来以个人 CloudBase UID 登录的账号。
+
+### 遇到截图中的问题时
+
+| 看到的现象 | 从哪里核对 |
+| --- | --- |
+| v1.7.1 进入人员页面只显示 UID 表单 | 在 v1.7.1 中，业务函数没有返回可用员工组时，页面会默认切到旧表单。v1.7.2 会保留「新增员工账号」入口并提示缺少的配置。 |
+| 页面有「连接异常／云函数调用未完成」 | 在同环境的 `replenishmentApi` 管理页用包内 `health.json` 测试。确认 `status: 200`、`data.version: cloudbase-1.7.2`、`authorizationConfigured: true`。若控制台测试通过而网站仍报错，查看该次函数调用日志，并核对网站 `config.json` 中的环境、函数名以及实际站点域名和调用权限。 |
+| 新增员工页没有权限组 | 打开 UID 绑定区，至少保存一个组，再刷新人员列表。如果页面提示函数没有返回权限组，先核对云函数版本和部署环境。 |
+| 员工已保存，但登录页没有「员工账号」 | 检查正在访问的网站根目录 `config.json` 中的 `employeeLoginUrl`，上传后重新加载页面。 |
+| 登录页有员工入口，提交后无法登录 | 检查账号启用状态、组 UID 是否有效，以及 `faceLoginApi` 是否为新版。核对网关地址、`APP_FACE_ORIGIN`、自定义登录开关和同环境的私钥。 |
 
 ## 已部署 v1.6.x 的升级步骤
 
-线体和货架授权需要同时更新业务云函数与前端。先部署 `02-replenishmentApi.zip`，再上传 `01-frontend.zip` 中的静态文件，最后覆盖 `index.html`。刷新后确认左侧显示 **V1.7.1**。继续使用现有 `config.json`、人脸函数和数据库集合。
+线体和货架授权需要同时更新业务云函数与前端。先部署 `02-replenishmentApi.zip`，再上传 `01-frontend.zip` 中的静态文件，最后覆盖 `index.html`。刷新后确认左侧显示 **V1.7.2**。继续使用现有 `config.json`、人脸函数和数据库集合。
 
-v1.7.1 包含库存导入与料盒颜色显示、操作记录组合查询，以及按整条线体或单个货架授权。操作记录可组合筛选日期、客户料号、操作人、库位及操作类型，范围为最近 150 条操作中的可见记录。
+v1.7.2 包含库存导入与料盒颜色显示、操作记录组合查询，以及按整条线体或单个货架授权。操作记录可组合筛选日期、客户料号、操作人、库位及操作类型，范围为最近 150 条操作中的可见记录。
 
 ### 导入库存
 
@@ -52,7 +74,7 @@ Bossard 驻厂和最高管理员在「货架看板」下方打开 **库存导入
 1. 打开 CloudBase 控制台，选择 **上海 → buhler-demo**，确认页面顶部显示该环境。[打开控制台](https://tcb.cloud.tencent.com/dev)
 2. 打开 **云函数 / 托管 → 函数管理 → replenishmentApi → 函数代码 → 上传代码**。选择 `02-replenishmentApi.zip`，点击 **部署**。使用普通云函数、原 Node.js 20.19 运行时和执行方法 `index.main`。如原函数使用兼容的 Node.js 22，可继续使用。依赖已打包。
 3. 在 **函数配置 → 环境变量** 检查 `APP_ADMIN_UIDS`。值填 **身份认证 → 用户管理**中管理员账号的 **用户 ID**，用复制按钮取完整值。例如，若继续使用 `demo_admin`，复制这一行的用户 ID。已有管理员和邮件环境变量应随升级保留。
-4. 点函数页面右上角的 **测试**，将下方事件粘贴到编辑框，再点 **运行测试**。结果应有 `status: 200`、`data.version: cloudbase-1.7.1` 和 `data.authorizationConfigured: true`。
+4. 点函数页面右上角的 **测试**，将下方事件粘贴到编辑框，再点 **运行测试**。结果应有 `status: 200`、`data.version: cloudbase-1.7.2` 和 `data.authorizationConfigured: true`。
 
 ```json
 {"path":"/health","method":"GET"}
@@ -63,14 +85,16 @@ Bossard 驻厂和最高管理员在「货架看板」下方打开 **库存导入
 ### 1.2 上传网站
 
 1. 解压 `01-frontend.zip`。进入 **静态网站托管 → 文件管理**，打开网站根目录。
-2. 先上传 `app-v1.7.1-wuxi.js`、`app-v1.7.1-wuxi.css` 和 `app-v1.7.1-wuxi.js.LEGAL.txt`，最后上传并覆盖 `index.html`。沿用现有 `config.json`。
+2. 先上传 `app-v1.7.2-wuxi.js`、`app-v1.7.2-wuxi.css` 和 `app-v1.7.2-wuxi.js.LEGAL.txt`，最后上传并覆盖 `index.html`。沿用现有 `config.json`。
 3. 根目录没有 `config.json` 时，用记事本打开 `config.example.json`，另存为 `config.json`。将保存类型选为「所有文件」。用控制台复制的 **环境 ID** 和 **环境配置 → API Key → Publishable Key** 替换示例值，再上传这个文件。`faceLoginUrl` 暂填空字符串。
-4. 打开现有看板 HTTPS 地址，用管理员账号密码登录。看到左侧 **V1.7.1**，顶部显示「共享状态已同步」，表示前端与业务接口已接通。若登录请求出现跨域错误，检查 **HTTP 网关 → 跨域设置** 是否包含看板的实际域名。
+4. 打开现有看板 HTTPS 地址，用管理员账号密码登录。看到左侧 **V1.7.2**，顶部显示「共享状态已同步」，表示前端与业务接口已接通。若登录请求出现跨域错误，检查 **HTTP 网关 → 跨域设置** 是否包含看板的实际域名。
 
-### 1.3 给员工分组
+### 1.3 关联已有 CloudBase 个人账号
+
+本节供继续使用已有 CloudBase 个人账号的员工。使用员工个人账号开户的流程见上方「人员录入操作说明」。
 
 1. 在 **CloudBase → 身份认证 → 登录方式**启用用户名密码登录。在**用户管理**开通员工账号并复制对应的完整 UID。每位员工使用自己的账号。[CloudBase 身份认证](https://cloud.tencent.cn/document/product/876/121347)
-2. 用最高管理员登录看板，进入 **人员与权限 → 添加已开通的人员**。填写 UID、登录用户名和员工姓名，选择业务角色，勾选线体或货架并保存。新人员未勾选任何范围时没有货架权限。
+2. 用最高管理员登录看板，进入 **人员与权限 → 关联已有 CloudBase 账号**。填写 UID、登录用户名和员工姓名，选择业务角色，勾选线体或货架并保存。新人员未勾选任何范围时没有货架权限。
 3. 初始及后续最高管理员由 **`replenishmentApi` → 函数配置 → 环境变量 → `APP_ADMIN_UIDS`** 指定，多个 UID 用逗号分隔。开通刷脸的环境也应同步核对 `faceLoginApi` 的管理员 UID。其余六个业务角色在看板管理。[CloudBase 云函数环境变量](https://docs.cloudbase.net/cloud-function/function-configuration/env)
 
 | 权限组 | 报缺与下发叫料 | 撤销未下发报缺 | 确认补满 | 发补料邮件 | 库存导入及上海库存明细 | 5S 页面 | 管理入口 |

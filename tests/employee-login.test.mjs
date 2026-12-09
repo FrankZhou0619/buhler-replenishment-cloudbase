@@ -62,3 +62,34 @@ test('single-step employee login binds to the group and retains each employee id
   assert.equal((await request('/api/access/employee/save', { ...employee, originalUid: firstMember.uid, revision: 3, password: '', enabled: false })).status, 200);
   assert.equal((await request('/api/bootstrap', undefined, identity(renewed, 'cloud-zhang-new'))).status, 401);
 });
+
+
+test('the administrator can save a shared UID mapping once and use it from both functions', async () => {
+  const settings = { ...config, APP_EMPLOYEE_GROUP_UIDS: undefined };
+  const store = memoryStore();
+  const api = createService({ store, config: settings, catalog, layout });
+  const loginAccess = createAccess({ store, config: settings });
+  const request = (path, body, identity = owner) => api({ path, method: body ? 'POST' : 'GET', body }, identity);
+  const bindingsPath = '/api/access/employee/groups';
+  const employeePath = '/api/access/employee/save';
+  assert.equal((await request('/api/access')).data.employeeGroupStatus, 'missing');
+  assert.equal((await request(bindingsPath, { bindings: { worker: 'group-worker', lead: 'group-worker' }, revision: 0 })).status, 400);
+  const bound = await request(bindingsPath, { bindings: { worker: 'group-worker' }, revision: 0 });
+  assert.equal(bound.status, 200);
+  assert.deepEqual(bound.data.employeeRoles, ['worker']);
+  assert.equal((await request(bindingsPath, { bindings: {}, revision: 0 })).status, 409);
+  assert.equal((await request(employeePath, { originalUid: null, username: 'E101', label: '测试人员', role: 'worker',
+    enabled: true, rackScopes: ['M4'], password: initialPassword, revision: 1 })).status, 200);
+  const login = () => loginAccess.employeeLogin({ username: 'E101', password: initialPassword }, async id => id);
+  const { ticket: original } = await login();
+  const actor = await loginAccess.authorize({ uid: 'first-login', customUserId: original });
+  assert.equal(actor.role, 'worker');
+  assert.equal((await request(bindingsPath, { bindings: {}, revision: 2 }, { uid: 'first-login', customUserId: original })).status, 403);
+  assert.equal((await request(bindingsPath, { bindings: { worker: 'new-worker-group' }, revision: 2 })).status, 200);
+  await assert.rejects(loginAccess.authorize({ uid: 'first-login', customUserId: original }), { status: 401 });
+  const { ticket: renewed } = await login();
+  const newActor = await loginAccess.authorize({ uid: 'second-login', customUserId: renewed });
+  assert.equal(newActor.uid, actor.uid);
+  assert.equal((await request(bindingsPath, { bindings: {}, revision: 3 })).status, 200);
+  await assert.rejects(login(), { status: 503 });
+});

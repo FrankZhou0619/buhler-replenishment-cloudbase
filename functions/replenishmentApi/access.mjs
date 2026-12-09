@@ -39,9 +39,10 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     }
   }
   const configured = rescueAdmins.size > 0;
-  const groups = employeeGroups(config);
-  const groupUids = new Set(groups.values());
-  const enabledEmployee = member => Boolean(member?.enabled && member.employee && groups.get(member.role) === member.employee.groupUid);
+  const defaultEmployeeGroups = employeeGroups(config);
+  const getEmployeeGroups = directory => directory.employeeGroupBindings === undefined
+    ? defaultEmployeeGroups : employeeGroups({ APP_EMPLOYEE_GROUP_UIDS: JSON.stringify(directory.employeeGroupBindings) });
+  const enabledEmployee = (member, bindings) => Boolean(member?.enabled && member.employee && bindings.get(member.role) === member.employee.groupUid);
   const faceEnabled = config.APP_FACE_ENABLED === '1';
   const notice = config.APP_FACE_NOTICE?.trim().slice(0, 3500) || '';
   const noticeVersion = config.APP_FACE_NOTICE_VERSION?.trim().slice(0, 60) || '';
@@ -69,7 +70,7 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
   function requireAdmin(directory, actor) {
     const member = effectiveMember(directory, actor.uid);
     fail(!member?.enabled || !permits(effectiveRole(member), 'manage'), '只有管理员可以修改人员与权限。', 403);
-    fail(member.employee && (!enabledEmployee(member) || member.employee.loginId !== actor.employeeLoginId), '员工登录已失效，请重新登录。', 401);
+    fail(member.employee && (!enabledEmployee(member, getEmployeeGroups(directory).bindings) || member.employee.loginId !== actor.employeeLoginId), '员工登录已失效，请重新登录。', 401);
     fail(actor.authMethod === 'face' && member.face.authId !== actor.faceAuthId, '刷脸登录已失效，请使用账号密码重新登录。', 401);
   }
 
@@ -77,10 +78,11 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     fail(!identity?.uid || identity.anonymous, '请先登录。', 401);
     fail(!configured, '后台尚未配置APP_ADMIN_UIDS。请管理员在云函数环境变量填写首个管理员UID。', 503);
     const directory = await read();
+    const { bindings } = getEmployeeGroups(directory);
     const custom = typeof identity.customUserId === 'string' ? identity.customUserId : '';
     if (custom.startsWith('employee_')) {
       const member = directory.members.find(row => row.employee?.loginId === custom);
-      fail(!enabledEmployee(member), '员工登录已失效，请重新登录。', 401);
+      fail(!enabledEmployee(member, bindings), '员工登录已失效，请重新登录。', 401);
       return { uid: member.uid, role: member.role, label: member.label, authMethod: 'employee', employeeLoginId: custom, rackScopes: member.rackScopes ?? [] };
     }
     const face = custom.startsWith('face_');
@@ -90,17 +92,18 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
       fail(!member, '刷脸登录已失效，请使用账号密码重新登录。', 401);
       return { uid: member.uid, role: effectiveRole(member), label: member.label, authMethod: 'face', faceAuthId: custom, rackScopes: member.rackScopes ?? null };
     }
-    fail(groupUids.has(String(identity.uid)) && !rescueAdmins.has(String(identity.uid)), '请使用已开通的员工个人账号登录。', 403);
+    fail([...bindings.values()].includes(String(identity.uid)) && !rescueAdmins.has(String(identity.uid)), '请使用已开通的员工个人账号登录。', 403);
     const member = effectiveMember(directory, String(identity.uid));
     fail(!member?.enabled || member.employee, '此账号未加入权限组或已停用，请联系管理员。', 403);
     return { uid: member.uid, role: effectiveRole(member), label: member.label, authMethod: 'password', rackScopes: member.rackScopes ?? null };
   }
 
   async function directoryView(directory, target = store) {
+    const { status: employeeGroupStatus, bindings } = getEmployeeGroups(directory);
     const members = new Map([...legacy].filter(([uid]) => legacyMember(directory, uid)));
     for (const member of directory.members) members.set(member.uid, member);
     return {
-      revision: directory.revision, faceConfigured, employeeRoles: [...groups.keys()], ...await getScopes(target),
+      revision: directory.revision, faceConfigured, employeeGroupStatus, employeeRoles: [...bindings.keys()], employeeGroupBindings: Object.fromEntries(bindings), ...await getScopes(target),
       members: [...members.values()].map(member => ({
         ...publicMember(member), role: effectiveRole(member), protected: rescueAdmins.has(member.uid)
       })),
@@ -172,13 +175,35 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
     });
   }
 
+  async function saveEmployeeGroups(actor, input) {
+    fail(actor.authMethod !== 'password' || !rescueAdmins.has(actor.uid), '请使用基础 CloudBase 管理员账号配置权限组 UID。', 403);
+    const values = input.bindings;
+    const { status, bindings } = employeeGroups({ APP_EMPLOYEE_GROUP_UIDS: JSON.stringify(values) });
+    fail(!values || status === 'invalid', '请填写有效且相互独立的 CloudBase UID。');
+    return store.transaction(async tx => {
+      const directory = await read(tx);
+      requireAdmin(directory, actor);
+      fail(input.revision !== directory.revision, '人员设置已更新，请刷新后再保存。', 409);
+      directory.employeeGroupBindings = Object.fromEntries(bindings);
+      for (const member of directory.members) {
+        if (!member.employee) continue;
+        const groupUid = bindings.get(member.role) ?? null;
+        if (groupUid === member.employee.groupUid) continue;
+        member.employee.groupUid = groupUid;
+        member.employee.loginId = newEmployeeLoginId();
+      }
+      recordChange(directory, actor.uid, actor.uid, '更新员工权限组 UID 绑定');
+      await tx.set('state', directoryId, directory);
+      return directoryView(directory, tx);
+    });
+  }
+
   async function saveEmployee(actor, input) {
     // Reject a non-administrator before spending resources on password hashing.
     requireAdmin(await read(), actor);
     const username = normalizeUsername(input.username);
     const label = typeof input.label === 'string' ? input.label.trim() : '';
-    const groupUid = groups.get(input.role);
-    fail(!username || username.length > 64 || /[\p{C}\s]/u.test(username) || !label || label.length > 60 || !groupUid || typeof input.enabled !== 'boolean', '请填写唯一员工账号、姓名和已绑定的权限组。');
+    fail(!username || username.length > 64 || /[\p{C}\s]/u.test(username) || !label || label.length > 60 || typeof input.enabled !== 'boolean', '请填写唯一员工账号、姓名和已绑定的权限组。');
     fail(input.originalUid !== null && typeof input.originalUid !== 'string', '请选择要编辑的员工。');
     const password = input.password ? await hashEmployeePassword(input.password) : null;
     const nextUid = 'staff-' + randomBytes(16).toString('hex');
@@ -187,6 +212,8 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
       const directory = await read(tx);
       requireAdmin(directory, actor);
       fail(input.revision !== directory.revision, '人员设置已更新，请刷新后再保存。', 409);
+      const groupUid = getEmployeeGroups(directory).bindings.get(input.role);
+      fail(!groupUid, '请先绑定该员工的权限组。');
       const current = input.originalUid === null ? null : getMember(directory, input.originalUid);
       fail(input.originalUid !== null && !current?.employee, '员工账号不存在。', 404);
       fail(!current && !password, '请设置员工初始密码。');
@@ -207,11 +234,13 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
   }
 
   async function employeeLogin(input, issueTicket) {
-    fail(!configured || !groups.size, '员工账号登录尚未配置。', 503);
+    const directory = await read();
+    const { bindings } = getEmployeeGroups(directory);
+    fail(!configured || !bindings.size, '员工账号登录尚未配置。', 503);
     const username = normalizeUsername(input.username);
     const password = input.password;
     fail(!username || username.length > 64 || !validEmployeePassword(password), '账号或密码错误。', 401);
-    const member = (await read()).members.find(row => row.employee && normalizeUsername(row.username) === username);
+    const member = directory.members.find(row => row.employee && normalizeUsername(row.username) === username);
     const attemptId = 'staff-login-rate-' + (member?.uid ?? 'unknown');
     const now = Date.parse(clock());
     await store.transaction(async tx => {
@@ -221,7 +250,7 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
       await tx.set('state', attemptId, active ? { ...previous, count: previous.count + 1 } : { count: 1, until: now + 5 * 60_000 });
     });
     const verified = await verifyEmployeePassword(password, member?.employee.password);
-    fail(!verified || !enabledEmployee(member), '账号或密码错误，或员工账号已停用。', 401);
+    fail(!verified || !enabledEmployee(member, bindings), '账号或密码错误，或员工账号已停用。', 401);
     return { ticket: await issueTicket(member.employee.loginId) };
   }
 
@@ -346,7 +375,7 @@ export function createAccess({ store, config = {}, clock = () => new Date().toIS
   }
 
   return {
-    saveEmployee, employeeLogin,
+    saveEmployee, saveEmployeeGroups, employeeLogin,
     configured, faceConfigured, notice, noticeVersion, read, authorize, overview, editMember, importMembers, removeMember, editFace, ownFace,
     enrollmentMember, saveReference, loginMember, faceReferenceId
   };
